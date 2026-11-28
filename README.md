@@ -6,13 +6,20 @@ Tauri 2 + Rust + React. Dữ liệu chỉ nằm trên máy, mã hóa toàn bộ.
 
 ## Chạy
 
-```powershell
-pnpm install
-pnpm tauri dev          # chạy dev
-pnpm tauri build        # build installer (NSIS)
-```
+Double-click **`start.cmd`** (hoặc shortcut **DevHub** trên Desktop / Start Menu sau lần chạy đầu). Script sẽ:
 
-Bản portable: `src-tauri\target\release\devhub.exe`.
+1. Build bản release nếu chưa có hoặc source đã thay đổi.
+2. Cài vào `%LOCALAPPDATA%\Programs\DevHub\DevHub.exe` (nếu DevHub đang mở bản cũ thì đóng để cập nhật).
+3. Tạo shortcut Desktop + Start Menu.
+4. Mở app (đang mở rồi thì chỉ đưa cửa sổ lên trước).
+
+```powershell
+.\start.cmd               # mở app
+.\start.cmd -Rebuild      # ép build lại
+.\start.cmd -Dev          # chế độ dev (hot reload)
+.\start.cmd -Autostart    # tự chạy cùng Windows   (-NoAutostart để bỏ)
+pnpm tauri build          # build installer NSIS
+```
 
 ## Tổ chức dữ liệu (đa lớp)
 
