@@ -3,6 +3,7 @@ import { Download, KeyRound } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { api, type Settings } from "../lib/api";
 import { useStore } from "../store";
+import { SyncSettings } from "./SyncSettings";
 import { Button, Label, Toggle } from "./ui";
 
 function Section({ title, desc, children }: { title: string; desc?: string; children: ReactNode }) {
@@ -56,7 +57,7 @@ export function SettingsPage() {
     try {
       await api.vaultChangePassword(pw.old, pw.next);
       setPw({ old: "", next: "", again: "" });
-      toast("Đã đổi master password và mã hóa lại toàn bộ vault");
+      toast("Đã đổi master password và mã hóa lại toàn bộ vault. Máy khác sẽ được hỏi mật khẩu mới khi đồng bộ.");
     } catch (e) {
       fail(e);
     } finally {
@@ -144,6 +145,13 @@ export function SettingsPage() {
             Lưu cài đặt
           </Button>
         </div>
+
+        <Section
+          title="Đồng bộ mã hóa"
+          desc="Toàn bộ vault được mã hóa bằng master password (Argon2id + XChaCha20-Poly1305) trước khi rời máy — Google / dịch vụ cloud chỉ thấy một file nhị phân. Các máy dùng chung master password; thay đổi được hợp nhất theo từng mục."
+        >
+          <SyncSettings />
+        </Section>
 
         <Section title="Đổi master password" desc="Toàn bộ dữ liệu được mã hóa lại bằng khóa mới. Nhật ký hoạt động sẽ bị xóa.">
           <div className="grid grid-cols-3 gap-3">

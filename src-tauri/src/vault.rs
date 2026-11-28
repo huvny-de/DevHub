@@ -1,6 +1,7 @@
 //! The unlocked, in-memory view of the encrypted store.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::Instant;
 
@@ -8,14 +9,18 @@ use zeroize::Zeroize;
 
 use crate::crypto::{self, KdfParams, MasterKey};
 use crate::error::{AppError, AppResult, other};
-use crate::model::{AuditEntry, CheckResult, Item, Project, Settings, Snapshot, now_ms};
+use crate::model::{AuditEntry, CheckResult, Item, Project, Settings, Snapshot, Tombstone, now_ms};
 use crate::store::Store;
+use crate::sync::{Envelope, Shared, SyncData};
 
 const VERIFIER: &[u8] = b"devhub-verifier-v1";
 const SETTINGS_ID: &str = "settings";
 
 pub struct Unlocked {
     key: MasterKey,
+    /// Keys replaced during this session (salt, key), so a sync copy sealed with the
+    /// previous password can still be merged right after a password change.
+    old_keys: Vec<(Vec<u8>, MasterKey)>,
     pub projects: HashMap<String, Project>,
     pub items: HashMap<String, Item>,
     pub settings: Settings,
@@ -35,15 +40,23 @@ impl Drop for Unlocked {
 
 impl Unlocked {
     pub fn project(&self, id: &str) -> AppResult<&Project> {
-        self.projects.get(id).ok_or_else(|| AppError::NotFound(format!("project {id}")))
+        self.projects
+            .get(id)
+            .ok_or_else(|| AppError::NotFound(format!("project {id}")))
     }
 
     pub fn item(&self, id: &str) -> AppResult<&Item> {
-        self.items.get(id).ok_or_else(|| AppError::NotFound(format!("item {id}")))
+        self.items
+            .get(id)
+            .ok_or_else(|| AppError::NotFound(format!("item {id}")))
     }
 
     pub fn project_items(&self, project_id: &str) -> Vec<&Item> {
-        let mut v: Vec<&Item> = self.items.values().filter(|i| i.belongs_to(project_id)).collect();
+        let mut v: Vec<&Item> = self
+            .items
+            .values()
+            .filter(|i| i.belongs_to(project_id))
+            .collect();
         v.sort_by(|a, b| a.section.cmp(&b.section).then(a.title.cmp(&b.title)));
         v
     }
@@ -78,7 +91,13 @@ impl Unlocked {
                 _ => {}
             }
         }
-        env.push(("DEVHUB_PROJECT".into(), self.projects.get(project_id).map(|p| p.name.clone()).unwrap_or_default()));
+        env.push((
+            "DEVHUB_PROJECT".into(),
+            self.projects
+                .get(project_id)
+                .map(|p| p.name.clone())
+                .unwrap_or_default(),
+        ));
         env
     }
 }
@@ -93,11 +112,76 @@ pub struct Vault {
     store: Store,
     inner: RwLock<Option<Unlocked>>,
     last_activity: Mutex<Instant>,
+    /// ms timestamp of the latest change not yet pushed by sync (0 = nothing pending).
+    last_change: AtomicI64,
 }
 
 impl Vault {
     pub fn new(store: Store) -> Self {
-        Self { store, inner: RwLock::new(None), last_activity: Mutex::new(Instant::now()) }
+        Self {
+            store,
+            inner: RwLock::new(None),
+            last_activity: Mutex::new(Instant::now()),
+            last_change: AtomicI64::new(0),
+        }
+    }
+
+    fn mark_dirty(&self) {
+        self.last_change.fetch_max(now_ms(), Ordering::SeqCst);
+    }
+
+    /// When the latest change not yet pushed by sync happened (0 = none).
+    pub fn pending_change_at(&self) -> i64 {
+        self.last_change.load(Ordering::SeqCst)
+    }
+
+    /// Called after a successful sync that started at `started` (ms); later changes stay pending.
+    pub fn clear_dirty(&self, started: i64) {
+        let cur = self.last_change.load(Ordering::SeqCst);
+        if cur != 0 && cur <= started {
+            let _ = self
+                .last_change
+                .compare_exchange(cur, 0, Ordering::SeqCst, Ordering::SeqCst);
+        }
+    }
+
+    fn meta_string(&self, key: &str) -> AppResult<Option<String>> {
+        Ok(self
+            .store
+            .get_meta(key)?
+            .map(|b| String::from_utf8_lossy(&b).into_owned()))
+    }
+
+    /// Stable id of this vault across devices (created lazily for older vaults).
+    pub fn vault_id(&self) -> AppResult<String> {
+        if let Some(id) = self.meta_string("vault_id")? {
+            return Ok(id);
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        self.store.set_meta("vault_id", id.as_bytes())?;
+        Ok(id)
+    }
+
+    /// When the current master key was set (ms). Decides which side wins after a password change.
+    pub fn key_epoch(&self) -> AppResult<i64> {
+        Ok(self
+            .meta_string("key_epoch")?
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0))
+    }
+
+    fn kdf_and_salt(&self) -> AppResult<(KdfParams, Vec<u8>)> {
+        let params: KdfParams = serde_json::from_slice(
+            &self
+                .store
+                .get_meta("kdf")?
+                .ok_or(AppError::NotInitialized)?,
+        )?;
+        let salt = self
+            .store
+            .get_meta("salt")?
+            .ok_or(AppError::NotInitialized)?;
+        Ok((params, salt))
     }
 
     pub fn store(&self) -> &Store {
@@ -119,7 +203,10 @@ impl Vault {
     }
 
     pub fn idle_secs(&self) -> u64 {
-        self.last_activity.lock().map(|t| t.elapsed().as_secs()).unwrap_or(0)
+        self.last_activity
+            .lock()
+            .map(|t| t.elapsed().as_secs())
+            .unwrap_or(0)
     }
 
     pub fn init(&self, password: &str) -> AppResult<()> {
@@ -134,11 +221,20 @@ impl Vault {
         let settings = Settings::default();
         self.store.set_meta("kdf", &serde_json::to_vec(&params)?)?;
         self.store.set_meta("salt", &salt)?;
-        self.store.put_record(SETTINGS_ID, "settings", &key.seal_json(SETTINGS_ID, &settings)?)?;
+        self.store
+            .set_meta("vault_id", uuid::Uuid::new_v4().to_string().as_bytes())?;
+        self.store
+            .set_meta("key_epoch", now_ms().to_string().as_bytes())?;
+        self.store.put_record(
+            SETTINGS_ID,
+            "settings",
+            &key.seal_json(SETTINGS_ID, &settings)?,
+        )?;
         self.store.set_meta("verifier", &verifier)?;
         let mut guard = self.inner.write().map_err(|_| other("lock poisoned"))?;
         *guard = Some(Unlocked {
             key,
+            old_keys: Vec::new(),
             projects: HashMap::new(),
             items: HashMap::new(),
             settings,
@@ -150,10 +246,11 @@ impl Vault {
     }
 
     fn derive_existing(&self, password: &str) -> AppResult<MasterKey> {
-        let verifier = self.store.get_meta("verifier")?.ok_or(AppError::NotInitialized)?;
-        let salt = self.store.get_meta("salt")?.ok_or(AppError::NotInitialized)?;
-        let params: KdfParams =
-            serde_json::from_slice(&self.store.get_meta("kdf")?.ok_or(AppError::NotInitialized)?)?;
+        let verifier = self
+            .store
+            .get_meta("verifier")?
+            .ok_or(AppError::NotInitialized)?;
+        let (params, salt) = self.kdf_and_salt()?;
         let key = crypto::derive_key(password, &salt, &params)?;
         match key.open(b"verifier", &verifier) {
             Ok(v) if v.as_slice() == VERIFIER => Ok(key),
@@ -186,7 +283,14 @@ impl Vault {
             }
         }
         let mut guard = self.inner.write().map_err(|_| other("lock poisoned"))?;
-        *guard = Some(Unlocked { key, projects, items, settings, checks });
+        *guard = Some(Unlocked {
+            key,
+            old_keys: Vec::new(),
+            projects,
+            items,
+            settings,
+            checks,
+        });
         drop(guard);
         self.touch();
         Ok(())
@@ -204,28 +308,95 @@ impl Vault {
         let params = KdfParams::default();
         let salt = crypto::random_bytes::<16>()?;
         let new_key = crypto::derive_key(new, &salt, &params)?;
+        let vault_id = self.vault_id()?;
+        self.rekey(new_key, &params, &salt, now_ms(), &vault_id)?;
+        self.mark_dirty();
+        Ok(())
+    }
+
+    /// Re-seal every record with `new_key` and switch the vault's KDF metadata to it.
+    fn rekey(
+        &self,
+        new_key: MasterKey,
+        params: &KdfParams,
+        salt: &[u8],
+        epoch: i64,
+        vault_id: &str,
+    ) -> AppResult<()> {
+        let (_, old_salt) = self.kdf_and_salt()?;
         let mut guard = self.inner.write().map_err(|_| other("lock poisoned"))?;
         let u = guard.as_mut().ok_or(AppError::Locked)?;
         let mut records = Vec::new();
         for p in u.projects.values() {
-            records.push((p.id.clone(), "project".to_string(), new_key.seal_json(&p.id, p)?));
+            records.push((
+                p.id.clone(),
+                "project".to_string(),
+                new_key.seal_json(&p.id, p)?,
+            ));
         }
         for i in u.items.values() {
-            records.push((i.id.clone(), "item".to_string(), new_key.seal_json(&i.id, i)?));
+            records.push((
+                i.id.clone(),
+                "item".to_string(),
+                new_key.seal_json(&i.id, i)?,
+            ));
         }
         for c in u.checks.values() {
             let id = check_id(&c.item_id);
             records.push((id.clone(), "check".to_string(), new_key.seal_json(&id, c)?));
         }
-        records.push((SETTINGS_ID.into(), "settings".into(), new_key.seal_json(SETTINGS_ID, &u.settings)?));
+        records.push((
+            SETTINGS_ID.into(),
+            "settings".into(),
+            new_key.seal_json(SETTINGS_ID, &u.settings)?,
+        ));
+        for rec in self
+            .store
+            .all_records()?
+            .into_iter()
+            .filter(|r| r.kind == "local")
+        {
+            if let Ok(plain) = u.key.open(rec.id.as_bytes(), &rec.blob) {
+                records.push((
+                    rec.id.clone(),
+                    "local".into(),
+                    new_key.seal(rec.id.as_bytes(), &plain)?,
+                ));
+            }
+        }
         let meta = vec![
-            ("kdf", serde_json::to_vec(&params)?),
+            ("kdf", serde_json::to_vec(params)?),
             ("salt", salt.to_vec()),
             ("verifier", new_key.seal(b"verifier", VERIFIER)?),
+            ("vault_id", vault_id.as_bytes().to_vec()),
+            ("key_epoch", epoch.to_string().into_bytes()),
         ];
         self.store.rewrite_all(&meta, &records)?;
-        u.key = new_key;
+        let old = std::mem::replace(&mut u.key, new_key);
+        u.old_keys.push((old_salt, old));
         Ok(())
+    }
+
+    /// Device-local secret (e.g. the Google Drive refresh token): sealed, never synced.
+    pub fn local_secret(&self, name: &str) -> AppResult<Option<String>> {
+        let id = format!("local:{name}");
+        self.read(|u| match self.store.get_record(&id)? {
+            Some(blob) => Ok(Some(
+                String::from_utf8_lossy(&u.key.open(id.as_bytes(), &blob)?).into_owned(),
+            )),
+            None => Ok(None),
+        })
+    }
+
+    pub fn set_local_secret(&self, name: &str, value: Option<&str>) -> AppResult<()> {
+        let id = format!("local:{name}");
+        self.read(|u| match value {
+            Some(v) => {
+                self.store
+                    .put_record(&id, "local", &u.key.seal(id.as_bytes(), v.as_bytes())?)
+            }
+            None => self.store.delete_records(std::slice::from_ref(&id), &[]),
+        })
     }
 
     pub fn read<T>(&self, f: impl FnOnce(&Unlocked) -> AppResult<T>) -> AppResult<T> {
@@ -243,9 +414,18 @@ impl Vault {
     pub fn snapshot(&self) -> AppResult<Snapshot> {
         self.read(|u| {
             let mut projects: Vec<Project> = u.projects.values().cloned().collect();
-            projects.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+            projects.sort_by(|a, b| {
+                b.pinned
+                    .cmp(&a.pinned)
+                    .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
             let items = u.items.values().map(Item::masked).collect();
-            Ok(Snapshot { projects, items, settings: u.settings.clone(), checks: u.checks.values().cloned().collect() })
+            Ok(Snapshot {
+                projects,
+                items,
+                settings: u.settings.clone(),
+                checks: u.checks.values().cloned().collect(),
+            })
         })
     }
 
@@ -262,32 +442,52 @@ impl Vault {
                 p.created_at = old.created_at;
             }
             p.updated_at = now;
-            self.store.put_record(&p.id, "project", &u.key.seal_json(&p.id, &p)?)?;
+            self.store
+                .put_record(&p.id, "project", &u.key.seal_json(&p.id, &p)?)?;
             u.projects.insert(p.id.clone(), p.clone());
             Ok(p)
         })
+        .inspect(|_| self.mark_dirty())
     }
 
     pub fn delete_project(&self, id: &str) -> AppResult<()> {
         self.write(|u| {
+            let now = now_ms();
             let mut ids = vec![id.to_string()];
-            let owned: Vec<String> = u.items.values().filter(|i| i.project_id == id).map(|i| i.id.clone()).collect();
+            let mut tombs = vec![Tombstone {
+                id: id.to_string(),
+                kind: "project".into(),
+                deleted_at: now,
+            }];
+            let owned: Vec<String> = u
+                .items
+                .values()
+                .filter(|i| i.project_id == id)
+                .map(|i| i.id.clone())
+                .collect();
             for iid in &owned {
                 ids.push(iid.clone());
                 ids.push(check_id(iid));
+                tombs.push(Tombstone {
+                    id: iid.clone(),
+                    kind: "item".into(),
+                    deleted_at: now,
+                });
             }
             // Unlink from items owned by other projects.
             let mut relinked = Vec::new();
             for item in u.items.values_mut() {
                 if item.linked_project_ids.iter().any(|p| p == id) {
                     item.linked_project_ids.retain(|p| p != id);
+                    item.updated_at = now;
                     relinked.push(item.clone());
                 }
             }
             for item in &relinked {
-                self.store.put_record(&item.id, "item", &u.key.seal_json(&item.id, item)?)?;
+                self.store
+                    .put_record(&item.id, "item", &u.key.seal_json(&item.id, item)?)?;
             }
-            self.store.delete_records(&ids)?;
+            self.store.delete_records(&ids, &tombs)?;
             u.projects.remove(id);
             for iid in owned {
                 u.items.remove(&iid);
@@ -295,10 +495,15 @@ impl Vault {
             }
             if u.settings.active_project_id.as_deref() == Some(id) {
                 u.settings.active_project_id = None;
-                self.store.put_record(SETTINGS_ID, "settings", &u.key.seal_json(SETTINGS_ID, &u.settings)?)?;
+                self.store.put_record(
+                    SETTINGS_ID,
+                    "settings",
+                    &u.key.seal_json(SETTINGS_ID, &u.settings)?,
+                )?;
             }
             Ok(())
         })
+        .inspect(|_| self.mark_dirty())
     }
 
     pub fn save_item(&self, mut item: Item) -> AppResult<Item> {
@@ -317,39 +522,66 @@ impl Vault {
                 item.created_at = old.created_at;
             }
             item.updated_at = now;
-            item.linked_project_ids.retain(|p| p != &item.project_id && u.projects.contains_key(p));
+            item.linked_project_ids
+                .retain(|p| p != &item.project_id && u.projects.contains_key(p));
             for f in &mut item.fields {
                 f.has_value = false;
                 f.key = f.key.trim().to_string();
             }
             item.fields.retain(|f| !f.key.is_empty());
-            self.store.put_record(&item.id, "item", &u.key.seal_json(&item.id, &item)?)?;
+            self.store
+                .put_record(&item.id, "item", &u.key.seal_json(&item.id, &item)?)?;
             u.items.insert(item.id.clone(), item.clone());
             Ok(item.masked())
         })
+        .inspect(|_| self.mark_dirty())
     }
 
     pub fn delete_item(&self, id: &str) -> AppResult<()> {
         self.write(|u| {
-            self.store.delete_records(&[id.to_string(), check_id(id)])?;
+            let tomb = Tombstone {
+                id: id.to_string(),
+                kind: "item".into(),
+                deleted_at: now_ms(),
+            };
+            self.store
+                .delete_records(&[id.to_string(), check_id(id)], &[tomb])?;
             u.items.remove(id);
             u.checks.remove(id);
             Ok(())
         })
+        .inspect(|_| self.mark_dirty())
     }
 
     pub fn update_settings(&self, f: impl FnOnce(&mut Settings)) -> AppResult<Settings> {
-        self.write(|u| {
+        let mut shared_changed = false;
+        let out = self.write(|u| {
+            let before = (u.settings.sections.clone(), u.settings.groups.clone());
+            let stamp = u.settings.shared_updated_at;
             f(&mut u.settings);
-            self.store.put_record(SETTINGS_ID, "settings", &u.key.seal_json(SETTINGS_ID, &u.settings)?)?;
+            u.settings.shared_updated_at = stamp;
+            if before != (u.settings.sections.clone(), u.settings.groups.clone()) {
+                u.settings.shared_updated_at = now_ms();
+                shared_changed = true;
+            }
+            self.store.put_record(
+                SETTINGS_ID,
+                "settings",
+                &u.key.seal_json(SETTINGS_ID, &u.settings)?,
+            )?;
             Ok(u.settings.clone())
-        })
+        })?;
+        if shared_changed {
+            self.mark_dirty();
+        }
+        Ok(out)
     }
 
     pub fn save_check(&self, c: CheckResult) -> AppResult<()> {
         self.write(|u| {
             let id = check_id(&c.item_id);
-            self.store.put_record(&id, "check", &u.key.seal_json(&id, &c)?)?;
+            self.store
+                .put_record(&id, "check", &u.key.seal_json(&id, &c)?)?;
             u.checks.insert(c.item_id.clone(), c);
             Ok(())
         })
@@ -365,8 +597,273 @@ impl Vault {
     pub fn recent_audit(&self, limit: u32) -> AppResult<Vec<AuditEntry>> {
         self.read(|u| {
             let rows = self.store.recent_audit(limit)?;
-            Ok(rows.into_iter().filter_map(|(_, blob)| u.key.open_json("audit", &blob).ok()).collect())
+            Ok(rows
+                .into_iter()
+                .filter_map(|(_, blob)| u.key.open_json("audit", &blob).ok())
+                .collect())
         })
+    }
+}
+
+// ---------- sync ----------
+
+fn sync_aad(vault_id: &str) -> Vec<u8> {
+    format!("devhub-sync:{vault_id}").into_bytes()
+}
+
+fn same<T: serde::Serialize>(a: &T, b: &T) -> bool {
+    matches!((serde_json::to_value(a), serde_json::to_value(b)), (Ok(x), Ok(y)) if x == y)
+}
+
+/// Open an envelope with a password (another device / an older key). Returns the key too.
+pub fn open_envelope_with_password(
+    env: &Envelope,
+    password: &str,
+) -> AppResult<(MasterKey, SyncData)> {
+    let salt = env.salt_bytes()?;
+    let key = crypto::derive_key(password, &salt, &env.kdf)?;
+    let plain = key
+        .open(&sync_aad(&env.vault_id), &env.payload_bytes()?)
+        .map_err(|_| AppError::WrongPassword)?;
+    let data: SyncData = serde_json::from_slice(&plain)?;
+    Ok((key, data))
+}
+
+impl Vault {
+    /// Everything that travels between devices (full values, secrets included — the envelope is sealed).
+    pub fn export_sync(&self) -> AppResult<SyncData> {
+        let tombstones = self.store.all_tombstones()?;
+        self.read(|u| {
+            let mut data = SyncData {
+                device: std::env::var("COMPUTERNAME").unwrap_or_default(),
+                written_at: now_ms(),
+                projects: u.projects.values().cloned().collect(),
+                items: u.items.values().cloned().collect(),
+                tombstones,
+                shared: Shared {
+                    sections: u.settings.sections.clone(),
+                    groups: u.settings.groups.clone(),
+                    updated_at: u.settings.shared_updated_at,
+                },
+            };
+            data.normalize();
+            Ok(data)
+        })
+    }
+
+    pub fn seal_envelope(&self, data: &SyncData) -> AppResult<Vec<u8>> {
+        let vault_id = self.vault_id()?;
+        let key_epoch = self.key_epoch()?;
+        let (kdf, salt) = self.kdf_and_salt()?;
+        let payload =
+            self.read(|u| u.key.seal(&sync_aad(&vault_id), &serde_json::to_vec(data)?))?;
+        Envelope::new(vault_id, key_epoch, kdf, &salt, &payload).to_bytes()
+    }
+
+    /// `Some` when the envelope was written with this vault's current key (or one it replaced this session).
+    pub fn open_envelope(&self, env: &Envelope) -> AppResult<Option<SyncData>> {
+        if env.vault_id != self.vault_id()? {
+            return Ok(None);
+        }
+        let (_, salt) = self.kdf_and_salt()?;
+        let env_salt = env.salt_bytes()?;
+        let plain = self.read(|u| {
+            let key = if env_salt == salt {
+                Some(&u.key)
+            } else {
+                u.old_keys
+                    .iter()
+                    .find(|(s, _)| *s == env_salt)
+                    .map(|(_, k)| k)
+            };
+            key.map(|k| k.open(&sync_aad(&env.vault_id), &env.payload_bytes()?))
+                .transpose()
+        })?;
+        plain
+            .map(|p| serde_json::from_slice(&p).map_err(Into::into))
+            .transpose()
+    }
+
+    /// Switch this vault to the key of a sync envelope (its password becomes the master password here).
+    pub fn adopt_envelope_key(&self, env: &Envelope, key: MasterKey) -> AppResult<()> {
+        self.rekey(
+            key,
+            &env.kdf,
+            &env.salt_bytes()?,
+            env.key_epoch,
+            &env.vault_id,
+        )
+    }
+
+    /// Make local state equal to `merged`. Returns true when visible data changed.
+    pub fn apply_sync(&self, merged: &SyncData) -> AppResult<bool> {
+        let local_tombs = self.store.all_tombstones()?;
+        self.write(|u| {
+            let mut puts = Vec::new();
+            let mut deletes = Vec::new();
+
+            // Only records the merge explicitly deleted go away; anything created or edited
+            // locally after the snapshot was taken is kept (and pushed by the next sync).
+            let merged_tomb_ids: HashSet<&str> =
+                merged.tombstones.iter().map(|t| t.id.as_str()).collect();
+            let mut new_projects = Vec::new();
+            for p in &merged.projects {
+                match u.projects.get(&p.id) {
+                    Some(old) if old.updated_at > p.updated_at || same(old, p) => {}
+                    _ => {
+                        puts.push((
+                            p.id.clone(),
+                            "project".to_string(),
+                            u.key.seal_json(&p.id, p)?,
+                        ));
+                        new_projects.push(p.clone());
+                    }
+                }
+            }
+            let gone_p: Vec<String> = u
+                .projects
+                .keys()
+                .filter(|id| merged_tomb_ids.contains(id.as_str()))
+                .cloned()
+                .collect();
+            deletes.extend(gone_p.iter().cloned());
+
+            let mut new_items = Vec::new();
+            for i in &merged.items {
+                match u.items.get(&i.id) {
+                    Some(old) if old.updated_at > i.updated_at || same(old, i) => {}
+                    _ => {
+                        puts.push((i.id.clone(), "item".to_string(), u.key.seal_json(&i.id, i)?));
+                        new_items.push(i.clone());
+                    }
+                }
+            }
+            let gone_i: Vec<String> = u
+                .items
+                .values()
+                .filter(|i| {
+                    merged_tomb_ids.contains(i.id.as_str()) || gone_p.contains(&i.project_id)
+                })
+                .map(|i| i.id.clone())
+                .collect();
+            for id in &gone_i {
+                deletes.push(id.clone());
+                deletes.push(check_id(id));
+            }
+
+            let drop_tombs: Vec<String> = local_tombs
+                .iter()
+                .filter(|t| !merged_tomb_ids.contains(t.id.as_str()))
+                .map(|t| t.id.clone())
+                .collect();
+            let new_tombs: Vec<Tombstone> = merged
+                .tombstones
+                .iter()
+                .filter(|t| !local_tombs.contains(t))
+                .cloned()
+                .collect();
+
+            let mut settings_changed = false;
+            if merged.shared.updated_at > u.settings.shared_updated_at {
+                u.settings.sections = merged.shared.sections.clone();
+                u.settings.groups = merged.shared.groups.clone();
+                u.settings.shared_updated_at = merged.shared.updated_at;
+                settings_changed = true;
+            }
+            if let Some(active) = u.settings.active_project_id.clone()
+                && gone_p.contains(&active)
+            {
+                u.settings.active_project_id = None;
+                settings_changed = true;
+            }
+            if settings_changed {
+                puts.push((
+                    SETTINGS_ID.into(),
+                    "settings".into(),
+                    u.key.seal_json(SETTINGS_ID, &u.settings)?,
+                ));
+            }
+
+            let changed = !puts.is_empty() || !deletes.is_empty();
+            if changed || !drop_tombs.is_empty() || !new_tombs.is_empty() {
+                self.store
+                    .apply_batch(&puts, &deletes, &new_tombs, &drop_tombs)?;
+            }
+            for p in new_projects {
+                u.projects.insert(p.id.clone(), p);
+            }
+            for id in gone_p {
+                u.projects.remove(&id);
+            }
+            for i in new_items {
+                u.items.insert(i.id.clone(), i);
+            }
+            for id in gone_i {
+                u.items.remove(&id);
+                u.checks.remove(&id);
+            }
+            Ok(changed)
+        })
+    }
+
+    /// Create this vault from a sync envelope (new device). Leaves the vault unlocked.
+    pub fn restore_from(&self, env: &Envelope, password: &str) -> AppResult<()> {
+        if self.is_initialized()? {
+            return Err(AppError::AlreadyInitialized);
+        }
+        let (key, data) = open_envelope_with_password(env, password)?;
+        let salt = env.salt_bytes()?;
+        let mut settings = Settings::default();
+        if data.shared.updated_at > 0 {
+            settings.sections = data.shared.sections.clone();
+            settings.groups = data.shared.groups.clone();
+            settings.shared_updated_at = data.shared.updated_at;
+        }
+        let mut puts = Vec::new();
+        for p in &data.projects {
+            puts.push((
+                p.id.clone(),
+                "project".to_string(),
+                key.seal_json(&p.id, p)?,
+            ));
+        }
+        for i in &data.items {
+            puts.push((i.id.clone(), "item".to_string(), key.seal_json(&i.id, i)?));
+        }
+        puts.push((
+            SETTINGS_ID.into(),
+            "settings".into(),
+            key.seal_json(SETTINGS_ID, &settings)?,
+        ));
+        self.store.apply_batch(&puts, &[], &data.tombstones, &[])?;
+        self.store.set_meta("kdf", &serde_json::to_vec(&env.kdf)?)?;
+        self.store.set_meta("salt", &salt)?;
+        self.store.set_meta("vault_id", env.vault_id.as_bytes())?;
+        self.store
+            .set_meta("key_epoch", env.key_epoch.to_string().as_bytes())?;
+        // The verifier is written last: it is what marks the vault as initialized.
+        self.store
+            .set_meta("verifier", &key.seal(b"verifier", VERIFIER)?)?;
+        let mut guard = self.inner.write().map_err(|_| other("lock poisoned"))?;
+        *guard = Some(Unlocked {
+            key,
+            old_keys: Vec::new(),
+            projects: data
+                .projects
+                .iter()
+                .map(|p| (p.id.clone(), p.clone()))
+                .collect(),
+            items: data
+                .items
+                .iter()
+                .map(|i| (i.id.clone(), i.clone()))
+                .collect(),
+            settings,
+            checks: HashMap::new(),
+        });
+        drop(guard);
+        self.touch();
+        Ok(())
     }
 }
 
@@ -376,7 +873,9 @@ fn check_id(item_id: &str) -> String {
 
 fn validate_password(pw: &str) -> AppResult<()> {
     if pw.chars().count() < 8 {
-        return Err(AppError::Invalid("master password tối thiểu 8 ký tự".into()));
+        return Err(AppError::Invalid(
+            "master password tối thiểu 8 ký tự".into(),
+        ));
     }
     Ok(())
 }

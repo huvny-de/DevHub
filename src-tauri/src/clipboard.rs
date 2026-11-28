@@ -18,7 +18,8 @@ pub fn copy(text: &str, clear_after_secs: u32) -> AppResult<()> {
             .map_err(|e| other(format!("clipboard: {e}")))?;
     }
     #[cfg(not(windows))]
-    cb.set_text(text.to_string()).map_err(|e| other(format!("clipboard: {e}")))?;
+    cb.set_text(text.to_string())
+        .map_err(|e| other(format!("clipboard: {e}")))?;
 
     let expected = Zeroizing::new(text.to_string());
     std::thread::spawn(move || {

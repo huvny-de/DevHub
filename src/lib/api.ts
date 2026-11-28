@@ -54,6 +54,38 @@ export interface Settings {
   sections: string[];
   groups: string[];
   lastCheckAt: number;
+  sharedUpdatedAt: number;
+}
+
+export type SyncProvider = "none" | "folder" | "gdrive";
+
+export interface SyncStatus {
+  provider: SyncProvider;
+  folder: string;
+  clientId: string;
+  hasClientSecret: boolean;
+  account: string;
+  auto: boolean;
+  connected: boolean;
+  syncing: boolean;
+  lastSyncAt: number;
+  lastError: string | null;
+  needsPassword: boolean;
+  remoteDevice: string | null;
+  pendingChanges: boolean;
+}
+
+export interface SyncReport {
+  changedLocal: boolean;
+  pushed: boolean;
+  mergedFiles: number;
+  adoptedRemoteKey: boolean;
+}
+
+export interface RemoteProbe {
+  found: boolean;
+  files: number;
+  modified: string | null;
 }
 
 export interface CheckResult {
@@ -137,6 +169,10 @@ export function errorMessage(e: unknown): string {
   return String(e);
 }
 
+export function errorCode(e: unknown): string {
+  return e && typeof e === "object" && "code" in e ? String((e as AppErrorDto).code) : "";
+}
+
 export function isLockedError(e: unknown): boolean {
   return !!e && typeof e === "object" && (e as AppErrorDto).code === "locked";
 }
@@ -158,6 +194,25 @@ export interface CfDns {
   ttl: number;
   priority?: number;
   comment?: string | null;
+}
+
+export interface SshConfigHost {
+  alias: string;
+  host: string;
+  port: string;
+  user: string;
+  keyPath: string;
+  jumpHost: string;
+  extra: string[];
+  keyExists: boolean;
+  existingId: string | null;
+  existingProject: string | null;
+}
+
+export interface SshConfigScan {
+  path: string;
+  found: boolean;
+  hosts: SshConfigHost[];
 }
 
 export const api = {
@@ -221,4 +276,24 @@ export const api = {
   listAudit: (limit: number) => invoke<AuditEntry[]>("list_audit", { limit }),
   bridgeInfo: () => invoke<BridgeInfo>("bridge_info"),
   restartBridge: () => invoke<void>("restart_bridge"),
+
+  syncStatus: () => invoke<SyncStatus>("sync_status"),
+  syncConfigure: (config: {
+    provider: SyncProvider;
+    folder?: string;
+    auto: boolean;
+    clientId?: string;
+    clientSecret?: string;
+  }) => invoke<SyncStatus>("sync_configure", { config }),
+  syncDetectFolders: () => invoke<string[]>("sync_detect_folders"),
+  gdriveConnect: (clientId: string, clientSecret: string) =>
+    invoke<SyncStatus>("gdrive_connect", { clientId, clientSecret }),
+  gdriveDisconnect: () => invoke<SyncStatus>("gdrive_disconnect"),
+  syncNow: (password?: string) => invoke<SyncReport>("sync_now", { password: password ?? null }),
+  syncProbe: () => invoke<RemoteProbe>("sync_probe"),
+  syncRestore: (password: string) => invoke<void>("sync_restore", { password }),
+
+  sshConfigScan: (path?: string) => invoke<SshConfigScan>("ssh_config_scan", { path: path ?? null }),
+  sshConfigImport: (path: string | null, projectId: string, section: string, aliases: string[]) =>
+    invoke<{ created: number; updated: number }>("ssh_config_import", { path, projectId, section, aliases }),
 };

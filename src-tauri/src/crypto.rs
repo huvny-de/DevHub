@@ -24,7 +24,11 @@ pub struct KdfParams {
 impl Default for KdfParams {
     fn default() -> Self {
         // 64 MiB, 3 passes: ~0.3–0.6 s on a desktop CPU.
-        Self { m_kib: 64 * 1024, t: 3, p: 1 }
+        Self {
+            m_kib: 64 * 1024,
+            t: 3,
+            p: 1,
+        }
     }
 }
 
@@ -42,7 +46,8 @@ pub fn random_token() -> AppResult<String> {
 }
 
 pub fn derive_key(password: &str, salt: &[u8], params: &KdfParams) -> AppResult<MasterKey> {
-    let p = Params::new(params.m_kib, params.t, params.p, Some(32)).map_err(|_| AppError::Crypto)?;
+    let p =
+        Params::new(params.m_kib, params.t, params.p, Some(32)).map_err(|_| AppError::Crypto)?;
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, p);
     let mut out = Zeroizing::new([0u8; 32]);
     argon
@@ -60,7 +65,13 @@ impl MasterKey {
         let nonce = random_bytes::<NONCE_LEN>()?;
         let ct = self
             .cipher()
-            .encrypt(XNonce::from_slice(&nonce), Payload { msg: plaintext, aad })
+            .encrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: plaintext,
+                    aad,
+                },
+            )
             .map_err(|_| AppError::Crypto)?;
         let mut out = Vec::with_capacity(NONCE_LEN + ct.len());
         out.extend_from_slice(&nonce);
@@ -96,7 +107,11 @@ mod tests {
     use super::*;
 
     fn fast() -> KdfParams {
-        KdfParams { m_kib: 256, t: 1, p: 1 }
+        KdfParams {
+            m_kib: 256,
+            t: 1,
+            p: 1,
+        }
     }
 
     #[test]

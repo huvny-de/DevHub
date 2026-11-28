@@ -130,6 +130,8 @@ pub struct Settings {
     pub sections: Vec<String>,
     pub groups: Vec<String>,
     pub last_check_at: i64,
+    /// When `sections` / `groups` last changed (they are synced across devices).
+    pub shared_updated_at: i64,
 }
 
 impl Default for Settings {
@@ -142,13 +144,15 @@ impl Default for Settings {
             active_project_id: None,
             global_shortcut: "CommandOrControl+Shift+Space".into(),
             sections: [
-                "Frontend", "Backend", "Hosting", "Domain", "DevOps", "Database", "Accounts", "Khác",
+                "Frontend", "Backend", "Hosting", "Domain", "DevOps", "Database", "Accounts",
+                "Khác",
             ]
             .iter()
             .map(|s| s.to_string())
             .collect(),
             groups: vec![],
             last_check_at: 0,
+            shared_updated_at: 0,
         }
     }
 }
@@ -205,4 +209,14 @@ pub struct VaultStatus {
     pub initialized: bool,
     pub unlocked: bool,
     pub data_dir: String,
+}
+
+/// Remembers a deletion so it can be propagated by sync.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Tombstone {
+    pub id: String,
+    /// project | item
+    pub kind: String,
+    pub deleted_at: i64,
 }

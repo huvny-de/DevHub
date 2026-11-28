@@ -9,6 +9,7 @@ import {
   type Project,
   type RunInfo,
   type Settings,
+  type SyncStatus,
 } from "./lib/api";
 
 export type View =
@@ -41,8 +42,10 @@ interface State {
   paletteOpen: boolean;
   editingItem: { item: Item | null; projectId: string; kind?: string; section?: string } | null;
   editingProject: Project | null | "new";
+  sync: SyncStatus | null;
 
   boot: () => Promise<void>;
+  loadSync: () => Promise<void>;
   refresh: () => Promise<void>;
   setPhase: (p: Phase) => void;
   setView: (v: View) => void;
@@ -83,11 +86,21 @@ export const useStore = create<State>((set, get) => ({
   paletteOpen: false,
   editingItem: null,
   editingProject: null,
+  sync: null,
+
+  loadSync: async () => {
+    try {
+      set({ sync: await api.syncStatus() });
+    } catch {
+      /* status is best-effort */
+    }
+  },
 
   boot: async () => {
     try {
       const st = await api.vaultStatus();
       set({ dataDir: st.dataDir });
+      get().loadSync();
       if (!st.initialized) set({ phase: "setup" });
       else if (!st.unlocked) set({ phase: "locked" });
       else await get().refresh();
@@ -105,6 +118,7 @@ export const useStore = create<State>((set, get) => ({
       set({ projects: snap.projects, items: snap.items, settings: snap.settings, checks, phase: "unlocked" });
       const [runs, approvals] = await Promise.all([api.listRuns(), api.listApprovals()]);
       set({ runs, approvals });
+      get().loadSync();
     } catch (e) {
       if (isLockedError(e)) set({ phase: "locked" });
       else get().fail(e);

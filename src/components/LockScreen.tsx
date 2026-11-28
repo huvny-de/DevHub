@@ -1,7 +1,8 @@
-import { Loader2, Lock, ShieldCheck } from "lucide-react";
+import { CloudDownload, Loader2, Lock, ShieldCheck } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { api, errorMessage } from "../lib/api";
 import { useStore } from "../store";
+import { RestorePanel } from "./SyncSettings";
 import { Button } from "./ui";
 
 function strength(pw: string): { score: number; label: string } {
@@ -23,6 +24,7 @@ export function LockScreen({ mode }: { mode: "setup" | "locked" }) {
   const [pw2, setPw2] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [restoring, setRestoring] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => inputRef.current?.focus(), [mode]);
@@ -49,6 +51,24 @@ export function LockScreen({ mode }: { mode: "setup" | "locked" }) {
       setBusy(false);
     }
   };
+
+  if (restoring)
+    return (
+      <div className="flex h-full items-center justify-center overflow-y-auto bg-[radial-gradient(ellipse_at_top,#1b1f3a_0%,var(--color-bg)_55%)] py-8">
+        <div className="animate-pop w-[560px] rounded-2xl border border-line bg-panel/90 p-7 shadow-2xl shadow-black/60">
+          <div className="mb-5 flex items-center gap-3">
+            <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-500 to-sky-500">
+              <CloudDownload size={21} className="text-white" />
+            </div>
+            <div>
+              <div className="text-[17px] font-semibold">Khôi phục từ bản đồng bộ</div>
+              <div className="text-[12.5px] text-muted">Dùng lại vault đã đồng bộ từ máy khác (cần master password của vault đó)</div>
+            </div>
+          </div>
+          <RestorePanel onDone={refresh} onCancel={() => setRestoring(false)} />
+        </div>
+      </div>
+    );
 
   return (
     <div className="flex h-full items-center justify-center bg-[radial-gradient(ellipse_at_top,#1b1f3a_0%,var(--color-bg)_55%)]">
@@ -111,6 +131,15 @@ export function LockScreen({ mode }: { mode: "setup" | "locked" }) {
           {busy && <Loader2 size={15} className="animate-spin" />}
           {mode === "setup" ? "Tạo vault" : "Mở khóa"}
         </Button>
+        {mode === "setup" && (
+          <button
+            type="button"
+            className="mt-3 flex w-full items-center justify-center gap-1.5 text-[12.5px] text-muted hover:text-fg"
+            onClick={() => setRestoring(true)}
+          >
+            <CloudDownload size={14} /> Đã dùng DevHub ở máy khác? Khôi phục từ Google Drive
+          </button>
+        )}
         <div className="mt-4 truncate text-center text-[11px] text-faint" title={dataDir}>
           {dataDir}
         </div>

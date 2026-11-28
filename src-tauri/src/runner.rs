@@ -86,15 +86,20 @@ pub struct RunManager {
 
 impl RunManager {
     pub fn list(&self) -> Vec<RunInfo> {
-        let mut v: Vec<RunInfo> =
-            self.runs.lock().map(|m| m.values().map(|e| e.info.clone()).collect()).unwrap_or_default();
+        let mut v: Vec<RunInfo> = self
+            .runs
+            .lock()
+            .map(|m| m.values().map(|e| e.info.clone()).collect())
+            .unwrap_or_default();
         v.sort_by_key(|r| std::cmp::Reverse(r.started_at));
         v
     }
 
     pub fn kill(&self, id: &str) -> AppResult<()> {
         let mut m = self.runs.lock().map_err(|_| other("lock poisoned"))?;
-        let entry = m.get_mut(id).ok_or_else(|| AppError::NotFound(format!("run {id}")))?;
+        let entry = m
+            .get_mut(id)
+            .ok_or_else(|| AppError::NotFound(format!("run {id}")))?;
         if let Some(tx) = entry.kill.take() {
             let _ = tx.send(());
         }
@@ -150,11 +155,16 @@ impl RunManager {
             cmd.current_dir(cwd);
         }
         cmd.envs(spec.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
 
-        let mut child = cmd.spawn().map_err(|e| other(format!("không chạy được lệnh: {e}")))?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| other(format!("không chạy được lệnh: {e}")))?;
         let id = uuid::Uuid::new_v4().to_string();
         let (kill_tx, kill_rx) = oneshot::channel::<()>();
         let info = RunInfo {
@@ -171,14 +181,24 @@ impl RunManager {
         self.runs
             .lock()
             .map_err(|_| other("lock poisoned"))?
-            .insert(id.clone(), RunEntry { info: info.clone(), kill: Some(kill_tx) });
+            .insert(
+                id.clone(),
+                RunEntry {
+                    info: info.clone(),
+                    kill: Some(kill_tx),
+                },
+            );
         let _ = app.emit("run-started", &info);
 
         let (res_tx, res_rx) = watch::channel::<Option<RunResult>>(None);
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let out_task = stdout.map(|s| tauri::async_runtime::spawn(pump(s, self.clone(), app.clone(), id.clone(), "stdout")));
-        let err_task = stderr.map(|s| tauri::async_runtime::spawn(pump(s, self.clone(), app.clone(), id.clone(), "stderr")));
+        let out_task = stdout.map(|s| {
+            tauri::async_runtime::spawn(pump(s, self.clone(), app.clone(), id.clone(), "stdout"))
+        });
+        let err_task = stderr.map(|s| {
+            tauri::async_runtime::spawn(pump(s, self.clone(), app.clone(), id.clone(), "stderr"))
+        });
 
         let mgr = self.clone();
         let app2 = app.clone();
@@ -206,8 +226,16 @@ impl RunManager {
             };
             let code = status.and_then(|s| s.code());
             mgr.finish(&id2, code);
-            let _ = app2.emit("run-exit", serde_json::json!({ "runId": id2, "exitCode": code, "timedOut": timed_out }));
-            let _ = res_tx.send(Some(RunResult { exit_code: code, stdout, stderr, timed_out }));
+            let _ = app2.emit(
+                "run-exit",
+                serde_json::json!({ "runId": id2, "exitCode": code, "timedOut": timed_out }),
+            );
+            let _ = res_tx.send(Some(RunResult {
+                exit_code: code,
+                stdout,
+                stderr,
+                timed_out,
+            }));
         });
         Ok((id, res_rx))
     }
@@ -241,7 +269,14 @@ async fn pump<R: AsyncRead + Unpin>(
                 }
                 if !chunk.is_empty() {
                     mgr.append(&id, &chunk);
-                    let _ = app.emit("run-output", OutputEvent { run_id: &id, stream, chunk: &chunk });
+                    let _ = app.emit(
+                        "run-output",
+                        OutputEvent {
+                            run_id: &id,
+                            stream,
+                            chunk: &chunk,
+                        },
+                    );
                     if all.len() < MAX_CAPTURE {
                         all.push_str(&chunk);
                     }
@@ -255,7 +290,14 @@ async fn pump<R: AsyncRead + Unpin>(
             chunk = clean_clixml(&chunk);
         }
         mgr.append(&id, &chunk);
-        let _ = app.emit("run-output", OutputEvent { run_id: &id, stream, chunk: &chunk });
+        let _ = app.emit(
+            "run-output",
+            OutputEvent {
+                run_id: &id,
+                stream,
+                chunk: &chunk,
+            },
+        );
         all.push_str(&chunk);
     }
     all
@@ -301,7 +343,10 @@ pub fn clean_clixml(chunk: &str) -> String {
 }
 
 fn encode_ps(script: &str) -> String {
-    let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    let utf16: Vec<u8> = script
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
     base64::engine::general_purpose::STANDARD.encode(utf16)
 }
 
@@ -311,8 +356,16 @@ fn build_command(program: &Program) -> tokio::process::Command {
     match program {
         Program::PowerShell(script) => {
             let mut c = tokio::process::Command::new("powershell.exe");
-            c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand"]);
-            c.arg(encode_ps(&format!("{PS_PRELUDE}{script}\nexit $LASTEXITCODE")));
+            c.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-EncodedCommand",
+            ]);
+            c.arg(encode_ps(&format!(
+                "{PS_PRELUDE}{script}\nexit $LASTEXITCODE"
+            )));
             c
         }
         Program::Direct(exe, args) => {
@@ -329,7 +382,12 @@ pub fn ps_quote(s: &str) -> String {
 }
 
 /// Open a new visible PowerShell console window.
-pub fn open_terminal(title: &str, cwd: Option<&Path>, env: &[(String, String)], script: &str) -> AppResult<()> {
+pub fn open_terminal(
+    title: &str,
+    cwd: Option<&Path>,
+    env: &[(String, String)],
+    script: &str,
+) -> AppResult<()> {
     let safe_title: String = title.chars().filter(|c| !c.is_control()).collect();
     let full = format!(
         "$Host.UI.RawUI.WindowTitle = {};\n[Console]::OutputEncoding=[Text.Encoding]::UTF8;\n{}",
@@ -337,7 +395,14 @@ pub fn open_terminal(title: &str, cwd: Option<&Path>, env: &[(String, String)], 
         script
     );
     let mut cmd = std::process::Command::new("powershell.exe");
-    cmd.args(["-NoExit", "-NoLogo", "-ExecutionPolicy", "Bypass", "-EncodedCommand"]).arg(encode_ps(&full));
+    cmd.args([
+        "-NoExit",
+        "-NoLogo",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-EncodedCommand",
+    ])
+    .arg(encode_ps(&full));
     if let Some(dir) = cwd.filter(|p| p.is_dir()) {
         cmd.current_dir(dir);
     }
@@ -347,7 +412,8 @@ pub fn open_terminal(title: &str, cwd: Option<&Path>, env: &[(String, String)], 
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(CREATE_NEW_CONSOLE);
     }
-    cmd.spawn().map_err(|e| other(format!("không mở được terminal: {e}")))?;
+    cmd.spawn()
+        .map_err(|e| other(format!("không mở được terminal: {e}")))?;
     Ok(())
 }
 
@@ -360,7 +426,9 @@ pub struct SshTarget {
 }
 
 pub fn ssh_target(item: &Item, runtime_dir: &Path) -> AppResult<SshTarget> {
-    let host = item.field("host").ok_or_else(|| AppError::Invalid("SSH item thiếu host".into()))?;
+    let host = item
+        .field("host")
+        .ok_or_else(|| AppError::Invalid("SSH item thiếu host".into()))?;
     let user = item.field("user").or_else(|| item.field("username"));
     let user_host = match user {
         Some(u) => format!("{u}@{host}"),
@@ -368,7 +436,8 @@ pub fn ssh_target(item: &Item, runtime_dir: &Path) -> AppResult<SshTarget> {
     };
     let mut args: Vec<String> = Vec::new();
     if let Some(port) = item.field("port") {
-        port.parse::<u16>().map_err(|_| AppError::Invalid(format!("port không hợp lệ: {port}")))?;
+        port.parse::<u16>()
+            .map_err(|_| AppError::Invalid(format!("port không hợp lệ: {port}")))?;
         args.push("-p".into());
         args.push(port.into());
     }
@@ -394,14 +463,22 @@ pub fn ssh_target(item: &Item, runtime_dir: &Path) -> AppResult<SshTarget> {
     if let Some(extra) = item.field("extra_args") {
         args.extend(extra.split_whitespace().map(String::from));
     }
-    Ok(SshTarget { user_host, args, has_key, password: item.field("password").map(String::from) })
+    Ok(SshTarget {
+        user_host,
+        args,
+        has_key,
+        password: item.field("password").map(String::from),
+    })
 }
 
 /// Write a vault-stored private key to the runtime dir (wiped on lock / exit).
 fn materialize_key(runtime_dir: &Path, item_id: &str, content: &str) -> AppResult<PathBuf> {
     let dir = runtime_dir.join("keys");
     std::fs::create_dir_all(&dir)?;
-    let safe_id: String = item_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    let safe_id: String = item_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect();
     let path = dir.join(format!("{safe_id}.key"));
     let mut normalized = content.replace("\r\n", "\n");
     if !normalized.ends_with('\n') {

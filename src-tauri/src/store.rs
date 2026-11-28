@@ -7,8 +7,9 @@ use std::sync::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::{AppError, AppResult, other};
+use crate::model::Tombstone;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -29,11 +30,16 @@ impl Store {
         let conn = Connection::open(path)?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
         migrate(&conn)?;
-        Ok(Self { conn: Mutex::new(conn), path: path.to_path_buf() })
+        Ok(Self {
+            conn: Mutex::new(conn),
+            path: path.to_path_buf(),
+        })
     }
 
     fn conn(&self) -> AppResult<std::sync::MutexGuard<'_, Connection>> {
-        self.conn.lock().map_err(|_| other("database mutex poisoned"))
+        self.conn
+            .lock()
+            .map_err(|_| other("database mutex poisoned"))
     }
 
     pub fn path(&self) -> &Path {
@@ -42,8 +48,12 @@ impl Store {
 
     pub fn get_meta(&self, key: &str) -> AppResult<Option<Vec<u8>>> {
         let c = self.conn()?;
-        Ok(c.query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| r.get(0))
-            .optional()?)
+        Ok(
+            c.query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
+                r.get(0)
+            })
+            .optional()?,
+        )
     }
 
     pub fn set_meta(&self, key: &str, value: &[u8]) -> AppResult<()> {
@@ -59,7 +69,13 @@ impl Store {
         let c = self.conn()?;
         let mut stmt = c.prepare("SELECT id, kind, blob FROM records")?;
         let rows = stmt
-            .query_map([], |r| Ok(RawRecord { id: r.get(0)?, kind: r.get(1)?, blob: r.get(2)? }))?
+            .query_map([], |r| {
+                Ok(RawRecord {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    blob: r.get(2)?,
+                })
+            })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -74,18 +90,77 @@ impl Store {
         Ok(())
     }
 
-    pub fn delete_records(&self, ids: &[String]) -> AppResult<()> {
+    pub fn get_record(&self, id: &str) -> AppResult<Option<Vec<u8>>> {
+        let c = self.conn()?;
+        Ok(
+            c.query_row("SELECT blob FROM records WHERE id = ?1", params![id], |r| {
+                r.get(0)
+            })
+            .optional()?,
+        )
+    }
+
+    /// Delete records and remember the deletions (tombstones) for sync.
+    pub fn delete_records(&self, ids: &[String], tombs: &[Tombstone]) -> AppResult<()> {
+        self.apply_batch(&[], ids, tombs, &[])
+    }
+
+    /// One transaction: upsert records, delete records, upsert / drop tombstones.
+    pub fn apply_batch(
+        &self,
+        puts: &[(String, String, Vec<u8>)],
+        deletes: &[String],
+        tombs: &[Tombstone],
+        drop_tombs: &[String],
+    ) -> AppResult<()> {
         let mut c = self.conn()?;
         let tx = c.transaction()?;
-        for id in ids {
+        let now = crate::model::now_ms();
+        for (id, kind, blob) in puts {
+            tx.execute(
+                "INSERT INTO records(id, kind, blob, updated_at) VALUES(?1, ?2, ?3, ?4)
+                 ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, blob = excluded.blob, updated_at = excluded.updated_at",
+                params![id, kind, blob, now],
+            )?;
+        }
+        for id in deletes {
             tx.execute("DELETE FROM records WHERE id = ?1", params![id])?;
+        }
+        for t in tombs {
+            tx.execute(
+                "INSERT INTO tombstones(id, kind, deleted_at) VALUES(?1, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, deleted_at = MAX(deleted_at, excluded.deleted_at)",
+                params![t.id, t.kind, t.deleted_at],
+            )?;
+        }
+        for id in drop_tombs {
+            tx.execute("DELETE FROM tombstones WHERE id = ?1", params![id])?;
         }
         tx.commit()?;
         Ok(())
     }
 
-    /// Atomically replace meta + all records (used by master-password change).
-    pub fn rewrite_all(&self, meta: &[(&str, Vec<u8>)], records: &[(String, String, Vec<u8>)]) -> AppResult<()> {
+    pub fn all_tombstones(&self) -> AppResult<Vec<Tombstone>> {
+        let c = self.conn()?;
+        let mut stmt = c.prepare("SELECT id, kind, deleted_at FROM tombstones")?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(Tombstone {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    deleted_at: r.get(2)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Atomically replace meta + re-sealed records (master-password change / key adoption).
+    pub fn rewrite_all(
+        &self,
+        meta: &[(&str, Vec<u8>)],
+        records: &[(String, String, Vec<u8>)],
+    ) -> AppResult<()> {
         let mut c = self.conn()?;
         let tx = c.transaction()?;
         for (k, v) in meta {
@@ -96,8 +171,9 @@ impl Store {
         }
         for (id, kind, blob) in records {
             tx.execute(
-                "UPDATE records SET kind = ?2, blob = ?3 WHERE id = ?1",
-                params![id, kind, blob],
+                "INSERT INTO records(id, kind, blob, updated_at) VALUES(?1, ?2, ?3, ?4)
+                 ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, blob = excluded.blob",
+                params![id, kind, blob, crate::model::now_ms()],
             )?;
         }
         tx.execute("DELETE FROM audit", [])?;
@@ -107,7 +183,10 @@ impl Store {
 
     pub fn append_audit(&self, ts: i64, blob: &[u8]) -> AppResult<()> {
         let c = self.conn()?;
-        c.execute("INSERT INTO audit(ts, blob) VALUES(?1, ?2)", params![ts, blob])?;
+        c.execute(
+            "INSERT INTO audit(ts, blob) VALUES(?1, ?2)",
+            params![ts, blob],
+        )?;
         // Keep the log bounded.
         c.execute(
             "DELETE FROM audit WHERE id NOT IN (SELECT id FROM audit ORDER BY id DESC LIMIT 2000)",
@@ -156,6 +235,18 @@ fn migrate(conn: &Connection) -> AppResult<()> {
                  blob BLOB NOT NULL
              );
              PRAGMA user_version = 1;
+             COMMIT;",
+        )?;
+    }
+    if version < 2 {
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS tombstones (
+                 id TEXT PRIMARY KEY,
+                 kind TEXT NOT NULL,
+                 deleted_at INTEGER NOT NULL
+             );
+             PRAGMA user_version = 2;
              COMMIT;",
         )?;
     }

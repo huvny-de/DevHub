@@ -62,7 +62,8 @@ pub async fn check_ssl(host: &str, port: u16) -> AppResult<SslInfo> {
         .with_custom_certificate_verifier(Arc::new(InspectOnly(provider)))
         .with_no_client_auth();
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
-    let name = ServerName::try_from(host.to_string()).map_err(|_| other(format!("hostname không hợp lệ: {host}")))?;
+    let name = ServerName::try_from(host.to_string())
+        .map_err(|_| other(format!("hostname không hợp lệ: {host}")))?;
     let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect((host, port)))
         .await
         .map_err(|_| other("TLS: hết thời gian kết nối"))?
@@ -76,8 +77,8 @@ pub async fn check_ssl(host: &str, port: u16) -> AppResult<SslInfo> {
         .peer_certificates()
         .and_then(|c| c.first())
         .ok_or_else(|| other("TLS: server không gửi certificate"))?;
-    let (_, parsed) =
-        x509_parser::parse_x509_certificate(cert.as_ref()).map_err(|e| other(format!("TLS: cert lỗi: {e}")))?;
+    let (_, parsed) = x509_parser::parse_x509_certificate(cert.as_ref())
+        .map_err(|e| other(format!("TLS: cert lỗi: {e}")))?;
     Ok(SslInfo {
         not_after_ms: parsed.validity().not_after.timestamp() * 1000,
         issuer: parsed.issuer().to_string(),
@@ -96,34 +97,46 @@ pub async fn check_rdap(client: &reqwest::Client, domain: &str) -> AppResult<Dom
         .send()
         .await?;
     if !resp.status().is_success() {
-        return Err(other(format!("RDAP không hỗ trợ / không tìm thấy ({})", resp.status())));
+        return Err(other(format!(
+            "RDAP không hỗ trợ / không tìm thấy ({})",
+            resp.status()
+        )));
     }
     let body: Value = resp.json().await?;
     let expires_ms = body
         .get("events")
         .and_then(Value::as_array)
         .and_then(|evs| {
-            evs.iter().find(|e| e.get("eventAction").and_then(Value::as_str) == Some("expiration"))
+            evs.iter()
+                .find(|e| e.get("eventAction").and_then(Value::as_str) == Some("expiration"))
         })
         .and_then(|e| e.get("eventDate").and_then(Value::as_str))
         .and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok())
         .map(|d| d.timestamp_millis());
-    let registrar = body.get("entities").and_then(Value::as_array).and_then(|ents| {
-        ents.iter()
-            .find(|e| {
-                e.get("roles")
-                    .and_then(Value::as_array)
-                    .is_some_and(|r| r.iter().any(|x| x.as_str() == Some("registrar")))
-            })
-            .and_then(|e| e.pointer("/vcardArray/1"))
-            .and_then(Value::as_array)
-            .and_then(|props| {
-                props.iter().find(|p| p.get(0).and_then(Value::as_str) == Some("fn"))
-            })
-            .and_then(|p| p.get(3).and_then(Value::as_str))
-            .map(String::from)
-    });
-    Ok(DomainInfo { expires_ms, registrar })
+    let registrar = body
+        .get("entities")
+        .and_then(Value::as_array)
+        .and_then(|ents| {
+            ents.iter()
+                .find(|e| {
+                    e.get("roles")
+                        .and_then(Value::as_array)
+                        .is_some_and(|r| r.iter().any(|x| x.as_str() == Some("registrar")))
+                })
+                .and_then(|e| e.pointer("/vcardArray/1"))
+                .and_then(Value::as_array)
+                .and_then(|props| {
+                    props
+                        .iter()
+                        .find(|p| p.get(0).and_then(Value::as_str) == Some("fn"))
+                })
+                .and_then(|p| p.get(3).and_then(Value::as_str))
+                .map(String::from)
+        });
+    Ok(DomainInfo {
+        expires_ms,
+        registrar,
+    })
 }
 
 pub async fn check_http(client: &reqwest::Client, url: &str) -> AppResult<(u16, u64)> {
@@ -157,7 +170,11 @@ pub fn is_checkable(item: &Item) -> bool {
 }
 
 pub async fn check_item(item: &Item) -> CheckResult {
-    let mut r = CheckResult { item_id: item.id.clone(), checked_at: now_ms(), ..Default::default() };
+    let mut r = CheckResult {
+        item_id: item.id.clone(),
+        checked_at: now_ms(),
+        ..Default::default()
+    };
     let client = match http_client() {
         Ok(c) => c,
         Err(e) => {
@@ -182,7 +199,9 @@ pub async fn check_item(item: &Item) -> CheckResult {
             Err(e) => r.errors.push(format!("SSL: {e}")),
         }
     }
-    let url = item.field("health_url").or_else(|| item.field("url").filter(|u| u.starts_with("http")));
+    let url = item
+        .field("health_url")
+        .or_else(|| item.field("url").filter(|u| u.starts_with("http")));
     if let Some(url) = url {
         match check_http(&client, url).await {
             Ok((status, ms)) => {
@@ -212,7 +231,10 @@ mod tests {
 
     #[test]
     fn parses_host() {
-        assert_eq!(host_of("https://a.b.com:8443/x?y"), Some(("a.b.com".into(), true)));
+        assert_eq!(
+            host_of("https://a.b.com:8443/x?y"),
+            Some(("a.b.com".into(), true))
+        );
         assert_eq!(host_of("http://u:p@h.io/"), Some(("h.io".into(), false)));
         assert_eq!(host_of("nope"), None);
     }

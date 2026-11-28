@@ -47,6 +47,7 @@ Nhóm / Workspace (Cá nhân, Khách hàng A…)
 
 - **Terminal dự án**: PowerShell mở trong thư mục repo, đã nạp sẵn env của dự án (`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, biến từ item “Biến môi trường”…). Chạy `npx wrangler deploy` là đúng tài khoản, không lo cache account của wrangler.
 - **SSH 1 click**: mở terminal `ssh` với key/port/jump host. Nếu dùng mật khẩu, mật khẩu được copy sẵn để dán.
+- **Import `~/.ssh/config`**: nút *Import SSH config* trong dự án đọc các `Host` (kể cả `Include`, `Host *`), lấy host / port / user / IdentityFile / ProxyJump thành SSH item. Jump host trỏ tới alias khác được đổi thành `user@host:port` để dùng được trên máy khác. Host đã có thì chỉ được cập nhật, không tạo trùng; không đọc nội dung private key.
 - **Chạy lệnh trên server**: output hiện trực tiếp trong app.
 - **Cloudflare**: xem zones, sửa / thêm / xóa DNS record, purge cache, xem Workers & Pages.
 - **Theo dõi hạn**: domain (RDAP), SSL certificate, HTTP uptime, và các ngày hết hạn nhập tay. Tự kiểm tra mỗi 12 giờ khi mở khóa.
@@ -73,6 +74,10 @@ Tools agent nhận được:
 | `devhub_ssh_exec` | Chạy lệnh trên server qua SSH key |
 | `devhub_cloudflare_zones` / `_dns` | Đọc zones và DNS |
 | `devhub_get_secret` | Lấy 1 giá trị secret — **luôn phải duyệt** |
+| `devhub_kinds` | Các loại tài nguyên và field chuẩn (để agent nhập đúng chỗ) |
+| `devhub_save_item` | **Nhập liệu giùm**: tạo / sửa server, domain, tài khoản, API key, `.env`… |
+| `devhub_delete_item` | Xóa tài nguyên — **luôn phải duyệt** |
+| `devhub_save_project` | Tạo dự án mới (luôn phải duyệt) / sửa tên, repo, mô tả, hướng dẫn |
 
 **Chuyển dự án**: đặt dự án active trong app (nút ★ hoặc `Ctrl+K` → `Shift+Enter`); agent không truyền `project` sẽ tự làm việc với dự án đó. Agent cũng có thể truyền `project` theo tên.
 
@@ -85,13 +90,41 @@ Tools agent nhận được:
 
 Item có thể bật **“Ẩn với AI agent”**. Mọi hành động của agent được ghi vào nhật ký (mã hóa) ở trang Agent.
 
+### Để AI nhập liệu giùm
+
+Chỉ cần nói với agent, VD: *“lưu VPS mới 203.0.113.5, user root, key C:\Users\me\.ssh\id_ed25519 vào Acme”*, *“import file .env.production của repo này vào DevHub”*, *“tạo dự án Shop, repo C:\code\shop”*. Agent gọi `devhub_save_item` / `devhub_save_project`; hộp duyệt hiện **diff** (giá trị bí mật bị che) trước khi ghi.
+
+- Field như password / token / key / private_key tự được đánh dấu bí mật, kể cả khi agent quên.
+- Agent có thể đánh dấu một field là bí mật nhưng **không bao giờ bỏ** đánh dấu được (tránh lộ secret qua context).
+- Agent không đổi được quyền agent của dự án, không thấy / sửa được item “Ẩn với AI agent”.
+- Dự án `Tự động`: thêm/sửa không cần duyệt; **ghi đè hoặc xóa secret đang có, xóa item, sửa hướng dẫn cho agent, tạo dự án** luôn cần duyệt.
+- Nếu bạn sửa cùng item trong lúc hộp duyệt đang mở, thay đổi của agent bị hủy (agent được báo đọc lại).
+
 CLI cho script hoặc agent không hỗ trợ MCP:
 
 ```powershell
 node devhub-mcp.mjs cli context
 node devhub-mcp.mjs cli ssh "VPS production" "docker ps"
 node devhub-mcp.mjs cli wrangler deploy --project "Acme Portal"
+node devhub-mcp.mjs cli save-item '{"kind":"domain","title":"example.com","fields":[{"key":"domain","value":"example.com"}]}'
 ```
+
+## Đồng bộ Google Drive (mã hóa)
+
+**Cài đặt → Đồng bộ mã hóa.** Toàn bộ vault (dự án, tài nguyên, secret, các xóa) được đóng gói và mã hóa bằng master password trước khi rời máy, ghi thành 1 file `devhub-sync.dhv`. Cloud chỉ thấy file nhị phân + tham số Argon2 / salt.
+
+Hai cách:
+
+- **Google Drive (trực tiếp)** — DevHub tự đăng nhập Google với quyền `drive.appdata` (chỉ một thư mục ẩn riêng của app, không đọc được file nào khác). Cần tạo **OAuth Client ID loại Desktop app** 1 lần trong Google Cloud Console (hướng dẫn từng bước có sẵn trong app). Nhớ bấm **Publish app** ở OAuth consent screen, nếu không Google bắt đăng nhập lại sau 7 ngày.
+- **Thư mục đồng bộ** — chọn một thư mục mà Google Drive for desktop / OneDrive / Dropbox đang đồng bộ. Không cần OAuth.
+
+Cách hoạt động:
+
+- Tự đồng bộ vài giây sau mỗi thay đổi, khi mở khóa, và 5 phút/lần. Thanh trạng thái hiện lần đồng bộ cuối / lỗi.
+- Hợp nhất theo **từng mục** (bản sửa mới hơn thắng), xóa được truyền sang máy khác; file trùng / bản xung đột của Drive được gộp rồi dọn.
+- **Máy mới**: mở DevHub → *Khôi phục từ Google Drive* → kết nối → nhập master password.
+- **Đổi master password** trên một máy: máy khác sẽ báo *“Đồng bộ cần mật khẩu”* — nhập mật khẩu mới, dữ liệu được hợp nhất và máy đó chuyển sang mật khẩu mới.
+- Refresh token Google lưu mã hóa trong vault (riêng từng máy, không đồng bộ). Client secret của OAuth Desktop app không phải bí mật theo Google nên lưu cùng cấu hình.
 
 ## Bảo mật
 
@@ -103,5 +136,5 @@ node devhub-mcp.mjs cli wrangler deploy --project "Acme Portal"
 
 ## Dữ liệu
 
-`%APPDATA%\com.devhub.desktop\` — `vault.db` (mã hóa), `bridge.json`, `agent\devhub-mcp.mjs`.
+`%APPDATA%\com.devhub.desktop\` — `vault.db` (mã hóa), `bridge.json`, `agent\devhub-mcp.mjs`. Bản đồng bộ: `devhub-sync.dhv` (Drive app folder hoặc thư mục bạn chọn).
 Biến `DEVHUB_DATA_DIR` cho phép chạy một vault riêng (VD để thử nghiệm).

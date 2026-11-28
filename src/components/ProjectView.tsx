@@ -1,4 +1,4 @@
-import { Bot, Cloud, Code2, Copy, FolderOpen, Play, Plus, Search, Settings2, Star, Terminal, Boxes } from "lucide-react";
+import { Bot, Cloud, Code2, Copy, FolderOpen, Play, Plus, Search, Settings2, Star, Terminal, TerminalSquare, Boxes } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../lib/api";
 import { KINDS } from "../lib/kinds";
@@ -6,6 +6,7 @@ import { projectItems, useStore } from "../store";
 import { CloudflarePanel } from "./CloudflarePanel";
 import { ItemCard } from "./ItemCard";
 import { POLICIES } from "./ProjectEditor";
+import { SshImportModal } from "./SshImportModal";
 import { Button, Empty } from "./ui";
 
 type Tab = "resources" | "cloudflare" | "agent";
@@ -55,6 +56,7 @@ export function ProjectView({ id, tab: initialTab }: { id: string; tab?: Tab }) 
   const [tab, setTab] = useState<Tab>(initialTab ?? "resources");
   const [filter, setFilter] = useState("");
   const [cmd, setCmd] = useState("");
+  const [sshImport, setSshImport] = useState(false);
 
   useEffect(() => {
     setTab(initialTab ?? "resources");
@@ -213,6 +215,9 @@ export function ProjectView({ id, tab: initialTab }: { id: string; tab?: Tab }) 
                   />
                 </div>
               </form>
+              <Button onClick={() => setSshImport(true)} title="Import các Host trong ~/.ssh/config thành SSH item">
+                <TerminalSquare size={14} /> Import SSH config
+              </Button>
               <Button variant="primary" onClick={() => editItem(project.id, null, "account")}>
                 <Plus size={14} /> Thêm
               </Button>
@@ -237,6 +242,9 @@ export function ProjectView({ id, tab: initialTab }: { id: string; tab?: Tab }) 
                     }
                   )}
                 </div>
+                <button className="mt-3 text-[12.5px] text-muted hover:text-fg" onClick={() => setSshImport(true)}>
+                  hoặc import các host trong ~/.ssh/config →
+                </button>
               </div>
             ) : grouped.length === 0 ? (
               <Empty icon={<Search size={24} />} title="Không có kết quả" />
@@ -269,6 +277,7 @@ export function ProjectView({ id, tab: initialTab }: { id: string; tab?: Tab }) 
         {tab === "cloudflare" && cfItems.length > 0 && <CloudflarePanel items={cfItems} />}
         {tab === "agent" && <AgentContextTab projectId={project.id} />}
       </div>
+      {sshImport && <SshImportModal projectId={project.id} onClose={() => setSshImport(false)} />}
     </div>
   );
 }

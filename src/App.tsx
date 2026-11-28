@@ -1,5 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
-import { Loader2, Star, TerminalSquare } from "lucide-react";
+import { Cloud, CloudAlert, CloudOff, Loader2, Star, TerminalSquare } from "lucide-react";
 import { useEffect } from "react";
 import { api, type ApprovalRequest, type RunInfo } from "./lib/api";
 import { useStore } from "./store";
@@ -44,6 +44,10 @@ function useBackendEvents() {
         if (s().phase === "unlocked") s().setPaletteOpen(true);
       }),
       listen("active-project-changed", () => s().refresh()),
+      listen("vault-changed", () => {
+        if (s().phase === "unlocked") s().refresh();
+      }),
+      listen("sync-status", () => s().loadSync()),
     ];
     return () => {
       subs.forEach((p) => p.then((un) => un()));
@@ -94,8 +98,11 @@ function StatusBar() {
   const settings = useStore((s) => s.settings);
   const projects = useStore((s) => s.projects);
   const setView = useStore((s) => s.setView);
+  const sync = useStore((s) => s.sync);
   const running = runs.filter((r) => r.finishedAt == null).length;
   const active = projects.find((p) => p.id === settings?.activeProjectId);
+  const syncOn = sync && sync.provider !== "none";
+  const syncProblem = sync && (sync.lastError || sync.needsPassword);
   return (
     <div className="flex h-7 shrink-0 items-center gap-4 border-t border-line bg-panel px-3 text-[11.5px] text-faint">
       <button className="flex items-center gap-1.5 hover:text-fg" onClick={() => setRunsOpen(!runsOpen)}>
@@ -106,6 +113,35 @@ function StatusBar() {
       {active && (
         <button className="flex items-center gap-1 hover:text-fg" onClick={() => setView({ kind: "project", id: active.id })}>
           <Star size={11} className="fill-amber-400 text-amber-400" /> agent → {active.name}
+        </button>
+      )}
+      {syncOn && (
+        <button
+          className={`flex items-center gap-1.5 hover:text-fg ${syncProblem ? "text-amber-300" : ""}`}
+          onClick={() => setView({ kind: "settings" })}
+          title={sync.lastError ?? (sync.needsPassword ? "Cần mật khẩu của bản đồng bộ" : "Đồng bộ mã hóa")}
+        >
+          {sync.syncing ? (
+            <Loader2 size={12} className="animate-spin text-sky-400" />
+          ) : syncProblem ? (
+            <CloudAlert size={12} />
+          ) : (
+            <Cloud size={12} />
+          )}
+          {sync.syncing
+            ? "Đang đồng bộ…"
+            : sync.needsPassword
+              ? "Đồng bộ cần mật khẩu"
+              : sync.lastError
+                ? "Lỗi đồng bộ"
+                : sync.lastSyncAt
+                  ? `Đã đồng bộ ${new Date(sync.lastSyncAt).toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" })}`
+                  : "Chưa đồng bộ"}
+        </button>
+      )}
+      {sync && sync.provider === "none" && (
+        <button className="flex items-center gap-1.5 hover:text-fg" onClick={() => setView({ kind: "settings" })}>
+          <CloudOff size={12} /> Chưa bật đồng bộ
         </button>
       )}
       <span className="ml-auto">Ctrl+K tìm nhanh · Ctrl+L khóa</span>

@@ -26,6 +26,8 @@ pub enum AppError {
     Json(#[from] serde_json::Error),
     #[error("Lỗi HTTP: {0}")]
     Http(#[from] reqwest::Error),
+    #[error("Bản đồng bộ dùng mật khẩu khác — hãy nhập mật khẩu của bản đồng bộ")]
+    SyncPassword,
     #[error("{0}")]
     Other(String),
 }
@@ -45,6 +47,7 @@ impl AppError {
             AppError::Crypto => "crypto",
             AppError::Json(_) => "json",
             AppError::Http(_) => "http",
+            AppError::SyncPassword => "sync_password",
             AppError::Other(_) => "other",
         }
     }

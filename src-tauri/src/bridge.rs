@@ -19,6 +19,7 @@ use tauri::AppHandle;
 use tokio::sync::oneshot;
 
 use crate::agent::{self, Approvals};
+use crate::agent_write::{self, ItemInput, ProjectInput};
 use crate::cloudflare::Cf;
 use crate::crypto;
 use crate::error::{AppError, AppResult, other};
@@ -51,7 +52,10 @@ pub fn bridge_file(data_dir: &std::path::Path) -> PathBuf {
 
 impl Bridge {
     pub fn port(&self) -> Option<u16> {
-        self.running.lock().ok().and_then(|g| g.as_ref().map(|(p, _)| *p))
+        self.running
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|(p, _)| *p))
     }
 
     pub fn stop(&self, data_dir: &std::path::Path) {
@@ -82,7 +86,8 @@ impl Bridge {
                 break;
             }
         }
-        let listener = listener.ok_or_else(|| other("không tìm được cổng trống cho agent bridge"))?;
+        let listener =
+            listener.ok_or_else(|| other("không tìm được cổng trống cho agent bridge"))?;
         let port = listener.local_addr()?.port();
         let token = crypto::random_token()?;
         let info = json!({
@@ -94,7 +99,15 @@ impl Bridge {
         });
         std::fs::write(bridge_file(&data_dir), serde_json::to_vec_pretty(&info)?)?;
 
-        let ctx = Ctx { app, vault, runs, approvals, runtime_dir, token: Arc::new(token), port };
+        let ctx = Ctx {
+            app,
+            vault,
+            runs,
+            approvals,
+            runtime_dir,
+            token: Arc::new(token),
+            port,
+        };
         let router = Router::new()
             .route("/v1/status", get(status))
             .route("/v1/projects", get(projects))
@@ -105,6 +118,10 @@ impl Bridge {
             .route("/v1/secret", post(secret))
             .route("/v1/cloudflare/zones", get(cf_zones))
             .route("/v1/cloudflare/dns", get(cf_dns))
+            .route("/v1/kinds", get(kinds))
+            .route("/v1/item/save", post(save_item))
+            .route("/v1/item/delete", post(delete_item))
+            .route("/v1/project/save", post(save_project))
             .with_state(ctx);
         let (tx, rx) = oneshot::channel::<()>();
         tauri::async_runtime::spawn(async move {
@@ -141,7 +158,9 @@ impl From<AppError> for ApiErr {
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         let msg = match e {
-            AppError::Locked => "DevHub vault đang khóa — hãy nhờ người dùng mở khóa DevHub".to_string(),
+            AppError::Locked => {
+                "DevHub vault đang khóa — hãy nhờ người dùng mở khóa DevHub".to_string()
+            }
             other => other.to_string(),
         };
         ApiErr(code, msg)
@@ -152,12 +171,17 @@ type ApiResult = Result<Json<Value>, ApiErr>;
 
 fn auth(ctx: &Ctx, headers: &HeaderMap) -> Result<(), ApiErr> {
     if headers.contains_key("origin") {
-        return Err(ApiErr(StatusCode::FORBIDDEN, "browser requests are not allowed".into()));
+        return Err(ApiErr(
+            StatusCode::FORBIDDEN,
+            "browser requests are not allowed".into(),
+        ));
     }
     let host_ok = headers
         .get("host")
         .and_then(|h| h.to_str().ok())
-        .is_some_and(|h| h == format!("127.0.0.1:{}", ctx.port) || h == format!("localhost:{}", ctx.port));
+        .is_some_and(|h| {
+            h == format!("127.0.0.1:{}", ctx.port) || h == format!("localhost:{}", ctx.port)
+        });
     if !host_ok {
         return Err(ApiErr(StatusCode::FORBIDDEN, "invalid host".into()));
     }
@@ -186,7 +210,13 @@ fn audit(ctx: &Ctx, action: &str, project: &str, detail: &str, outcome: &str) {
 }
 
 /// Enforce the project's agent policy, asking the user when required.
-async fn gate(ctx: &Ctx, project: &Project, action: &str, detail: &str, secret: bool) -> Result<(), ApiErr> {
+async fn gate(
+    ctx: &Ctx,
+    project: &Project,
+    action: &str,
+    detail: &str,
+    secret: bool,
+) -> Result<(), ApiErr> {
     let allowed = match project.agent_policy {
         AgentPolicy::Off => false,
         AgentPolicy::Read => {
@@ -197,13 +227,20 @@ async fn gate(ctx: &Ctx, project: &Project, action: &str, detail: &str, secret: 
             ));
         }
         AgentPolicy::Auto if !secret => true,
-        _ => ctx.approvals.request(&ctx.app, project, action, detail, secret).await,
+        _ => {
+            ctx.approvals
+                .request(&ctx.app, project, action, detail, secret)
+                .await
+        }
     };
     if allowed {
         Ok(())
     } else {
         audit(ctx, action, &project.name, detail, "denied");
-        Err(ApiErr(StatusCode::FORBIDDEN, "người dùng đã từ chối (hoặc hết thời gian chờ duyệt)".into()))
+        Err(ApiErr(
+            StatusCode::FORBIDDEN,
+            "người dùng đã từ chối (hoặc hết thời gian chờ duyệt)".into(),
+        ))
     }
 }
 
@@ -267,7 +304,9 @@ async fn status(State(ctx): State<Ctx>, headers: HeaderMap) -> ApiResult {
         })
         .ok()
         .flatten();
-    Ok(Json(json!({ "ok": true, "unlocked": unlocked, "activeProject": active, "version": env!("CARGO_PKG_VERSION") })))
+    Ok(Json(
+        json!({ "ok": true, "unlocked": unlocked, "activeProject": active, "version": env!("CARGO_PKG_VERSION") }),
+    ))
 }
 
 async fn projects(State(ctx): State<Ctx>, headers: HeaderMap) -> ApiResult {
@@ -299,7 +338,11 @@ struct ProjectQuery {
     zone: Option<String>,
 }
 
-async fn context(State(ctx): State<Ctx>, headers: HeaderMap, Query(q): Query<ProjectQuery>) -> ApiResult {
+async fn context(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Query(q): Query<ProjectQuery>,
+) -> ApiResult {
     auth(&ctx, &headers)?;
     let (name, md) = ctx.vault.read(|u| {
         let p = agent::resolve_project(u, q.project.as_deref())?;
@@ -318,7 +361,11 @@ struct SshExecReq {
     timeout_sec: Option<u64>,
 }
 
-async fn ssh_exec(State(ctx): State<Ctx>, headers: HeaderMap, Json(req): Json<SshExecReq>) -> ApiResult {
+async fn ssh_exec(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(req): Json<SshExecReq>,
+) -> ApiResult {
     auth(&ctx, &headers)?;
     let (project, item) = ctx.vault.read(|u| {
         let p = agent::resolve_project(u, req.project.as_deref())?;
@@ -366,7 +413,11 @@ async fn run_in_project(
     let dir = match cwd.filter(|c| !c.trim().is_empty()) {
         Some(c) => {
             let path = PathBuf::from(&c);
-            if path.is_absolute() { path } else { PathBuf::from(&project.repo_path).join(path) }
+            if path.is_absolute() {
+                path
+            } else {
+                PathBuf::from(&project.repo_path).join(path)
+            }
         }
         None => PathBuf::from(&project.repo_path),
     };
@@ -388,7 +439,15 @@ async fn run_in_project(
 
 async fn run(State(ctx): State<Ctx>, headers: HeaderMap, Json(req): Json<RunReq>) -> ApiResult {
     auth(&ctx, &headers)?;
-    run_in_project(&ctx, req.project.as_deref(), "run", req.command, req.cwd, req.timeout_sec).await
+    run_in_project(
+        &ctx,
+        req.project.as_deref(),
+        "run",
+        req.command,
+        req.cwd,
+        req.timeout_sec,
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -400,10 +459,22 @@ struct WranglerReq {
     timeout_sec: Option<u64>,
 }
 
-async fn wrangler(State(ctx): State<Ctx>, headers: HeaderMap, Json(req): Json<WranglerReq>) -> ApiResult {
+async fn wrangler(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(req): Json<WranglerReq>,
+) -> ApiResult {
     auth(&ctx, &headers)?;
     let script = format!("npx --yes wrangler {}", req.args);
-    run_in_project(&ctx, req.project.as_deref(), "wrangler", script, req.cwd, req.timeout_sec.or(Some(600))).await
+    run_in_project(
+        &ctx,
+        req.project.as_deref(),
+        "wrangler",
+        script,
+        req.cwd,
+        req.timeout_sec.or(Some(600)),
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -413,7 +484,11 @@ struct SecretReq {
     field: String,
 }
 
-async fn secret(State(ctx): State<Ctx>, headers: HeaderMap, Json(req): Json<SecretReq>) -> ApiResult {
+async fn secret(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(req): Json<SecretReq>,
+) -> ApiResult {
     auth(&ctx, &headers)?;
     let (project, item) = ctx.vault.read(|u| {
         let p = agent::resolve_project(u, req.project.as_deref())?;
@@ -424,7 +499,12 @@ async fn secret(State(ctx): State<Ctx>, headers: HeaderMap, Json(req): Json<Secr
         .fields
         .iter()
         .find(|f| f.key.eq_ignore_ascii_case(&req.field))
-        .ok_or_else(|| ApiErr(StatusCode::NOT_FOUND, format!("field '{}' không tồn tại", req.field)))?;
+        .ok_or_else(|| {
+            ApiErr(
+                StatusCode::NOT_FOUND,
+                format!("field '{}' không tồn tại", req.field),
+            )
+        })?;
     let detail = format!("đọc secret {}.{}", item.title, field.key);
     gate(&ctx, &project, "get_secret", &detail, true).await?;
     audit(&ctx, "get_secret", &project.name, &detail, "approved");
@@ -447,7 +527,11 @@ fn cf_for(ctx: &Ctx, q: &ProjectQuery) -> Result<(Project, Cf), ApiErr> {
     Ok((p, Cf::from_item(&item)?))
 }
 
-async fn cf_zones(State(ctx): State<Ctx>, headers: HeaderMap, Query(q): Query<ProjectQuery>) -> ApiResult {
+async fn cf_zones(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Query(q): Query<ProjectQuery>,
+) -> ApiResult {
     auth(&ctx, &headers)?;
     let (p, cf) = cf_for(&ctx, &q)?;
     let zones = cf.zones().await?;
@@ -459,15 +543,26 @@ async fn cf_zones(State(ctx): State<Ctx>, headers: HeaderMap, Query(q): Query<Pr
     Ok(Json(json!({ "ok": true, "zones": slim })))
 }
 
-async fn cf_dns(State(ctx): State<Ctx>, headers: HeaderMap, Query(q): Query<ProjectQuery>) -> ApiResult {
+async fn cf_dns(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Query(q): Query<ProjectQuery>,
+) -> ApiResult {
     auth(&ctx, &headers)?;
-    let zone_key = q.zone.clone().ok_or_else(|| ApiErr(StatusCode::BAD_REQUEST, "thiếu zone".into()))?;
+    let zone_key = q
+        .zone
+        .clone()
+        .ok_or_else(|| ApiErr(StatusCode::BAD_REQUEST, "thiếu zone".into()))?;
     let (p, cf) = cf_for(&ctx, &q)?;
     let zone_id = if zone_key.contains('.') {
         let zones = cf.zones().await?;
         zones
             .iter()
-            .find(|z| z["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(&zone_key)))
+            .find(|z| {
+                z["name"]
+                    .as_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(&zone_key))
+            })
             .and_then(|z| z["id"].as_str().map(String::from))
             .ok_or_else(|| ApiErr(StatusCode::NOT_FOUND, format!("zone {zone_key}")))?
     } else {
@@ -479,5 +574,132 @@ async fn cf_dns(State(ctx): State<Ctx>, headers: HeaderMap, Query(q): Query<Proj
         .iter()
         .map(|r| json!({ "id": r["id"], "type": r["type"], "name": r["name"], "content": r["content"], "proxied": r["proxied"], "ttl": r["ttl"] }))
         .collect();
-    Ok(Json(json!({ "ok": true, "zoneId": zone_id, "records": slim })))
+    Ok(Json(
+        json!({ "ok": true, "zoneId": zone_id, "records": slim }),
+    ))
+}
+
+// ---------- writes ----------
+
+fn changed(ctx: &Ctx) {
+    let _ = tauri::Emitter::emit(&ctx.app, "vault-changed", ());
+}
+
+async fn kinds(State(ctx): State<Ctx>, headers: HeaderMap) -> ApiResult {
+    auth(&ctx, &headers)?;
+    Ok(Json(json!({ "ok": true, "kinds": crate::kinds::all() })))
+}
+
+async fn save_item(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(req): Json<ItemInput>,
+) -> ApiResult {
+    auth(&ctx, &headers)?;
+    let plan = ctx.vault.read(|u| agent_write::plan_item(u, &req))?;
+    let action = if plan.create {
+        "create_item"
+    } else {
+        "update_item"
+    };
+    gate(&ctx, &plan.owner, action, &plan.detail, plan.strict).await?;
+    // The user may have edited the vault while the dialog was open: re-plan and require the same diff.
+    let again = ctx.vault.read(|u| agent_write::plan_item(u, &req))?;
+    if again.detail != plan.detail {
+        audit(&ctx, action, &plan.owner.name, &plan.detail, "conflict");
+        return Err(ApiErr(
+            StatusCode::CONFLICT,
+            "dữ liệu đã thay đổi trong lúc chờ duyệt — hãy đọc lại context và thử lại".into(),
+        ));
+    }
+    let saved = ctx.vault.save_item(again.value)?;
+    let summary = ctx
+        .vault
+        .read(|u| Ok(agent_write::item_summary(u, &saved)))?;
+    audit(&ctx, action, &plan.owner.name, &plan.detail, "ok");
+    changed(&ctx);
+    Ok(Json(
+        json!({ "ok": true, "created": plan.create, "item": summary }),
+    ))
+}
+
+#[derive(Deserialize)]
+struct DeleteItemReq {
+    project: Option<String>,
+    item: String,
+}
+
+async fn delete_item(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(req): Json<DeleteItemReq>,
+) -> ApiResult {
+    auth(&ctx, &headers)?;
+    let plan = ctx
+        .vault
+        .read(|u| agent_write::plan_delete_item(u, req.project.as_deref(), &req.item))?;
+    gate(&ctx, &plan.owner, "delete_item", &plan.detail, true).await?;
+    ctx.vault.delete_item(&plan.value.id)?;
+    audit(&ctx, "delete_item", &plan.owner.name, &plan.detail, "ok");
+    changed(&ctx);
+    Ok(Json(json!({ "ok": true, "deleted": plan.value.title })))
+}
+
+async fn save_project(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(req): Json<ProjectInput>,
+) -> ApiResult {
+    auth(&ctx, &headers)?;
+    let plan = ctx.vault.read(|u| agent_write::plan_project(u, &req))?;
+    if plan.create {
+        // No policy exists yet for a new project: always ask.
+        if !ctx
+            .approvals
+            .request(&ctx.app, &plan.owner, "create_project", &plan.detail, true)
+            .await
+        {
+            audit(
+                &ctx,
+                "create_project",
+                &plan.owner.name,
+                &plan.detail,
+                "denied",
+            );
+            return Err(ApiErr(
+                StatusCode::FORBIDDEN,
+                "người dùng đã từ chối (hoặc hết thời gian chờ duyệt)".into(),
+            ));
+        }
+    } else {
+        gate(
+            &ctx,
+            &plan.owner,
+            "update_project",
+            &plan.detail,
+            plan.strict,
+        )
+        .await?;
+    }
+    let again = ctx.vault.read(|u| agent_write::plan_project(u, &req))?;
+    if !plan.create && again.detail != plan.detail {
+        return Err(ApiErr(
+            StatusCode::CONFLICT,
+            "dữ liệu đã thay đổi trong lúc chờ duyệt — hãy thử lại".into(),
+        ));
+    }
+    let value = if plan.create { plan.value } else { again.value };
+    let saved = ctx.vault.save_project(value)?;
+    let action = if plan.create {
+        "create_project"
+    } else {
+        "update_project"
+    };
+    audit(&ctx, action, &saved.name, &plan.detail, "ok");
+    changed(&ctx);
+    Ok(Json(json!({
+        "ok": true,
+        "created": plan.create,
+        "project": { "id": saved.id, "name": saved.name, "policy": saved.agent_policy, "repoPath": saved.repo_path },
+    })))
 }

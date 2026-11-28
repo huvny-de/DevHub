@@ -39,8 +39,11 @@ pub struct Approvals {
 
 impl Approvals {
     pub fn list(&self) -> Vec<ApprovalRequest> {
-        let mut v: Vec<ApprovalRequest> =
-            self.pending.lock().map(|m| m.values().map(|p| p.req.clone()).collect()).unwrap_or_default();
+        let mut v: Vec<ApprovalRequest> = self
+            .pending
+            .lock()
+            .map(|m| m.values().map(|p| p.req.clone()).collect())
+            .unwrap_or_default();
         v.sort_by_key(|r| r.ts);
         v
     }
@@ -67,7 +70,10 @@ impl Approvals {
     fn has_grant(&self, project_id: &str) -> bool {
         self.grants
             .lock()
-            .map(|g| g.get(project_id).is_some_and(|until| *until > Instant::now()))
+            .map(|g| {
+                g.get(project_id)
+                    .is_some_and(|until| *until > Instant::now())
+            })
             .unwrap_or(false)
     }
 
@@ -83,7 +89,10 @@ impl Approvals {
             && !p.req.secret
             && let Ok(mut g) = self.grants.lock()
         {
-            g.insert(p.req.project_id.clone(), Instant::now() + Duration::from_secs(u64::from(grant_minutes) * 60));
+            g.insert(
+                p.req.project_id.clone(),
+                Instant::now() + Duration::from_secs(u64::from(grant_minutes) * 60),
+            );
         }
         let _ = p.tx.send(approved);
         Ok(())
@@ -121,7 +130,13 @@ impl Approvals {
         let (tx, rx) = oneshot::channel();
         match self.pending.lock() {
             Ok(mut m) => {
-                m.insert(req.id.clone(), Pending { req: req.clone(), tx });
+                m.insert(
+                    req.id.clone(),
+                    Pending {
+                        req: req.clone(),
+                        tx,
+                    },
+                );
             }
             Err(_) => return false,
         }
@@ -131,7 +146,10 @@ impl Approvals {
             let _ = w.show();
             let _ = w.set_focus();
         }
-        let approved = matches!(tokio::time::timeout(Duration::from_secs(180), rx).await, Ok(Ok(true)));
+        let approved = matches!(
+            tokio::time::timeout(Duration::from_secs(180), rx).await,
+            Ok(Ok(true))
+        );
         if let Ok(mut m) = self.pending.lock() {
             m.remove(&req.id);
         }
@@ -150,25 +168,40 @@ pub fn resolve_project<'a>(u: &'a Unlocked, key: Option<&str>) -> AppResult<&'a 
             .or_else(|| u.projects.values().find(|p| p.name.eq_ignore_ascii_case(k)))
             .or_else(|| {
                 let lk = k.to_lowercase();
-                let mut matches = u.projects.values().filter(|p| p.name.to_lowercase().contains(&lk));
+                let mut matches = u
+                    .projects
+                    .values()
+                    .filter(|p| p.name.to_lowercase().contains(&lk));
                 match (matches.next(), matches.next()) {
                     (Some(one), None) => Some(one),
                     _ => None,
                 }
             }),
-        None => u.settings.active_project_id.as_deref().and_then(|id| u.projects.get(id)),
+        None => u
+            .settings
+            .active_project_id
+            .as_deref()
+            .and_then(|id| u.projects.get(id)),
     };
     match p {
         Some(p) if p.agent_policy != AgentPolicy::Off && !p.archived => Ok(p),
-        Some(_) | None if key.is_none() => {
-            Err(AppError::NotFound("chưa có project active — hãy chọn project trong DevHub hoặc truyền `project`".into()))
-        }
-        _ => Err(AppError::NotFound(format!("project '{}'", key.unwrap_or_default()))),
+        Some(_) | None if key.is_none() => Err(AppError::NotFound(
+            "chưa có project active — hãy chọn project trong DevHub hoặc truyền `project`".into(),
+        )),
+        _ => Err(AppError::NotFound(format!(
+            "project '{}'",
+            key.unwrap_or_default()
+        ))),
     }
 }
 
 /// Find an item inside a project by id, title, or (for ssh) host.
-pub fn resolve_item<'a>(u: &'a Unlocked, project: &Project, key: &str, kind: Option<&str>) -> AppResult<&'a Item> {
+pub fn resolve_item<'a>(
+    u: &'a Unlocked,
+    project: &Project,
+    key: &str,
+    kind: Option<&str>,
+) -> AppResult<&'a Item> {
     let key = key.trim();
     let items: Vec<&Item> = u
         .project_items(&project.id)
@@ -180,10 +213,16 @@ pub fn resolve_item<'a>(u: &'a Unlocked, project: &Project, key: &str, kind: Opt
         .iter()
         .find(|i| i.id == key)
         .or_else(|| items.iter().find(|i| i.title.eq_ignore_ascii_case(key)))
-        .or_else(|| items.iter().find(|i| i.field("host").is_some_and(|h| h.eq_ignore_ascii_case(key))))
+        .or_else(|| {
+            items
+                .iter()
+                .find(|i| i.field("host").is_some_and(|h| h.eq_ignore_ascii_case(key)))
+        })
         .or_else(|| {
             let lk = key.to_lowercase();
-            let mut m = items.iter().filter(|i| i.title.to_lowercase().contains(&lk));
+            let mut m = items
+                .iter()
+                .filter(|i| i.title.to_lowercase().contains(&lk));
             match (m.next(), m.next()) {
                 (Some(one), None) => Some(one),
                 _ => None,
@@ -197,8 +236,12 @@ fn policy_text(p: AgentPolicy) -> &'static str {
     match p {
         AgentPolicy::Off => "off",
         AgentPolicy::Read => "read — chỉ đọc context, không chạy lệnh",
-        AgentPolicy::Ask => "ask — mỗi lệnh / ssh / secret cần người dùng duyệt trong DevHub",
-        AgentPolicy::Auto => "auto — chạy lệnh / ssh không cần duyệt; secret vẫn cần duyệt",
+        AgentPolicy::Ask => {
+            "ask — mỗi lệnh / ssh / secret / ghi dữ liệu cần người dùng duyệt trong DevHub"
+        }
+        AgentPolicy::Auto => {
+            "auto — chạy lệnh / ssh / thêm-sửa dữ liệu không cần duyệt; đọc secret, xóa, ghi đè secret vẫn cần duyệt"
+        }
     }
 }
 
@@ -212,7 +255,10 @@ pub fn context_markdown(u: &Unlocked, project: &Project) -> String {
     if !project.repo_path.is_empty() {
         s.push_str(&format!("- Local repo: `{}`\n", project.repo_path));
     }
-    s.push_str(&format!("- Agent policy: {}\n", policy_text(project.agent_policy)));
+    s.push_str(&format!(
+        "- Agent policy: {}\n",
+        policy_text(project.agent_policy)
+    ));
     if !project.description.is_empty() {
         s.push_str(&format!("\n{}\n", project.description));
     }
@@ -222,8 +268,21 @@ pub fn context_markdown(u: &Unlocked, project: &Project) -> String {
         s.push('\n');
     }
 
-    let items: Vec<&Item> = u.project_items(&project.id).into_iter().filter(|i| !i.agent_hidden).collect();
-    let mut sections: Vec<&str> = items.iter().map(|i| if i.section.is_empty() { "Khác" } else { i.section.as_str() }).collect();
+    let items: Vec<&Item> = u
+        .project_items(&project.id)
+        .into_iter()
+        .filter(|i| !i.agent_hidden)
+        .collect();
+    let mut sections: Vec<&str> = items
+        .iter()
+        .map(|i| {
+            if i.section.is_empty() {
+                "Khác"
+            } else {
+                i.section.as_str()
+            }
+        })
+        .collect();
     sections.sort();
     sections.dedup();
     if !items.is_empty() {
@@ -231,9 +290,22 @@ pub fn context_markdown(u: &Unlocked, project: &Project) -> String {
     }
     for sec in sections {
         s.push_str(&format!("\n### {sec}\n\n"));
-        for i in items.iter().filter(|i| (if i.section.is_empty() { "Khác" } else { i.section.as_str() }) == sec) {
-            let linked = if i.project_id != project.id { " (shared)" } else { "" };
-            s.push_str(&format!("- **{}** [{}]{} — id `{}`\n", i.title, i.kind, linked, i.id));
+        for i in items.iter().filter(|i| {
+            (if i.section.is_empty() {
+                "Khác"
+            } else {
+                i.section.as_str()
+            }) == sec
+        }) {
+            let linked = if i.project_id != project.id {
+                " (shared)"
+            } else {
+                ""
+            };
+            s.push_str(&format!(
+                "- **{}** [{}]{} — id `{}`\n",
+                i.title, i.kind, linked, i.id
+            ));
             let mut secrets = Vec::new();
             for f in &i.fields {
                 if f.value.is_empty() {
@@ -242,9 +314,17 @@ pub fn context_markdown(u: &Unlocked, project: &Project) -> String {
                 if f.secret {
                     secrets.push(f.key.as_str());
                 } else if f.ftype == "multiline" {
-                    s.push_str(&format!("  - {}:\n```\n{}\n```\n", label(f.key.as_str(), &f.label), f.value));
+                    s.push_str(&format!(
+                        "  - {}:\n```\n{}\n```\n",
+                        label(f.key.as_str(), &f.label),
+                        f.value
+                    ));
                 } else {
-                    s.push_str(&format!("  - {}: {}\n", label(f.key.as_str(), &f.label), f.value));
+                    s.push_str(&format!(
+                        "  - {}: {}\n",
+                        label(f.key.as_str(), &f.label),
+                        f.value
+                    ));
                 }
             }
             if !secrets.is_empty() {
@@ -254,19 +334,41 @@ pub fn context_markdown(u: &Unlocked, project: &Project) -> String {
                 ));
             }
             if i.kind == "ssh" {
-                s.push_str(&format!("  - run remote commands: devhub_ssh_exec target=\"{}\"\n", i.title));
+                s.push_str(&format!(
+                    "  - run remote commands: devhub_ssh_exec target=\"{}\"\n",
+                    i.title
+                ));
             }
             if !i.notes.trim().is_empty() {
-                s.push_str(&format!("  - notes: {}\n", i.notes.trim().replace('\n', "\n    ")));
+                s.push_str(&format!(
+                    "  - notes: {}\n",
+                    i.notes.trim().replace('\n', "\n    ")
+                ));
             }
         }
     }
-    let env: Vec<String> = u.project_env(&project.id).into_iter().map(|(k, _)| k).collect();
+    let env: Vec<String> = u
+        .project_env(&project.id)
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect();
     s.push_str("\n## Environment injected into devhub_run / devhub_wrangler\n\n");
-    s.push_str(&format!("{}\n", env.iter().map(|k| format!("`{k}`")).collect::<Vec<_>>().join(", ")));
+    s.push_str(&format!(
+        "{}\n",
+        env.iter()
+            .map(|k| format!("`{k}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
     s.push_str(
         "\nWorking directory for devhub_run is the local repo. Values of these variables are never shown to you; \
          use them by name inside commands (e.g. `npx wrangler deploy` picks up CLOUDFLARE_API_TOKEN automatically).\n",
+    );
+    s.push_str(
+        "\n## Keeping DevHub up to date\n\nWhen you learn about infrastructure that is missing here (a new server, domain, \
+         account, API key, env var…), record it with devhub_save_item (devhub_kinds lists field keys). Update an \
+         existing item by passing `item` = its id. Put credentials in fields — they are stored encrypted and \
+         never shown back to you.\n",
     );
     s
 }

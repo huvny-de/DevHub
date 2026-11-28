@@ -24,22 +24,33 @@ impl Cf {
         let auth = if let Some(t) = item.field("api_token") {
             Auth::Token(t.to_string())
         } else if let (Some(k), Some(e)) = (item.field("api_key"), item.field("email")) {
-            Auth::GlobalKey { email: e.to_string(), key: k.to_string() }
+            Auth::GlobalKey {
+                email: e.to_string(),
+                key: k.to_string(),
+            }
         } else {
-            return Err(AppError::Invalid("Item Cloudflare cần api_token (hoặc email + api_key)".into()));
+            return Err(AppError::Invalid(
+                "Item Cloudflare cần api_token (hoặc email + api_key)".into(),
+            ));
         };
         let client = Client::builder()
             .user_agent("DevHub/0.1")
             .timeout(std::time::Duration::from_secs(30))
             .build()?;
-        Ok(Self { client, auth, account_id: item.field("account_id").map(String::from) })
+        Ok(Self {
+            client,
+            auth,
+            account_id: item.field("account_id").map(String::from),
+        })
     }
 
     fn req(&self, method: Method, path: &str) -> RequestBuilder {
         let rb = self.client.request(method, format!("{BASE}{path}"));
         match &self.auth {
             Auth::Token(t) => rb.bearer_auth(t),
-            Auth::GlobalKey { email, key } => rb.header("X-Auth-Email", email).header("X-Auth-Key", key),
+            Auth::GlobalKey { email, key } => {
+                rb.header("X-Auth-Email", email).header("X-Auth-Key", key)
+            }
         }
     }
 
@@ -77,7 +88,10 @@ impl Cf {
         loop {
             let sep = if path.contains('?') { '&' } else { '?' };
             let body = self
-                .send(self.req(Method::GET, &format!("{path}{sep}page={page}&per_page={per_page}")))
+                .send(self.req(
+                    Method::GET,
+                    &format!("{path}{sep}page={page}&per_page={per_page}"),
+                ))
                 .await?;
             if let Some(arr) = body.get("result").and_then(Value::as_array) {
                 out.extend(arr.iter().cloned());
@@ -104,7 +118,10 @@ impl Cf {
         match &self.auth {
             Auth::Token(_) => {
                 // User-owned tokens verify here; account-owned tokens via the account endpoint.
-                match self.send(self.req(Method::GET, "/user/tokens/verify")).await {
+                match self
+                    .send(self.req(Method::GET, "/user/tokens/verify"))
+                    .await
+                {
                     Ok(v) => Ok(v.get("result").cloned().unwrap_or(Value::Null)),
                     Err(e) => match &self.account_id {
                         Some(acc) => Ok(self
@@ -117,9 +134,12 @@ impl Cf {
                     },
                 }
             }
-            Auth::GlobalKey { .. } => {
-                Ok(self.send(self.req(Method::GET, "/user")).await?.get("result").cloned().unwrap_or(Value::Null))
-            }
+            Auth::GlobalKey { .. } => Ok(self
+                .send(self.req(Method::GET, "/user"))
+                .await?
+                .get("result")
+                .cloned()
+                .unwrap_or(Value::Null)),
         }
     }
 
@@ -132,7 +152,8 @@ impl Cf {
     }
 
     pub async fn dns_records(&self, zone: &str) -> AppResult<Vec<Value>> {
-        self.get_all(&format!("/zones/{}/dns_records", enc(zone)), 500).await
+        self.get_all(&format!("/zones/{}/dns_records", enc(zone)), 500)
+            .await
     }
 
     pub async fn save_dns(&self, zone: &str, record: &Value) -> AppResult<Value> {
@@ -151,17 +172,31 @@ impl Cf {
         if let Some(c) = record.get("comment").filter(|c| !c.is_null()) {
             body["comment"] = c.clone();
         }
-        let id = record.get("id").and_then(Value::as_str).filter(|s| !s.is_empty());
+        let id = record
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
         let rb = match id {
-            Some(id) => self.req(Method::PUT, &format!("/zones/{}/dns_records/{}", enc(zone), enc(id))),
+            Some(id) => self.req(
+                Method::PUT,
+                &format!("/zones/{}/dns_records/{}", enc(zone), enc(id)),
+            ),
             None => self.req(Method::POST, &format!("/zones/{}/dns_records", enc(zone))),
         };
-        Ok(self.send(rb.json(&body)).await?.get("result").cloned().unwrap_or(Value::Null))
+        Ok(self
+            .send(rb.json(&body))
+            .await?
+            .get("result")
+            .cloned()
+            .unwrap_or(Value::Null))
     }
 
     pub async fn delete_dns(&self, zone: &str, id: &str) -> AppResult<()> {
-        self.send(self.req(Method::DELETE, &format!("/zones/{}/dns_records/{}", enc(zone), enc(id))))
-            .await?;
+        self.send(self.req(
+            Method::DELETE,
+            &format!("/zones/{}/dns_records/{}", enc(zone), enc(id)),
+        ))
+        .await?;
         Ok(())
     }
 
@@ -176,18 +211,38 @@ impl Cf {
 
     pub async fn workers(&self) -> AppResult<Vec<Value>> {
         let acc = self.account()?;
-        let body = self.send(self.req(Method::GET, &format!("/accounts/{}/workers/scripts", enc(acc)))).await?;
-        Ok(body.get("result").and_then(Value::as_array).cloned().unwrap_or_default())
+        let body = self
+            .send(self.req(
+                Method::GET,
+                &format!("/accounts/{}/workers/scripts", enc(acc)),
+            ))
+            .await?;
+        Ok(body
+            .get("result")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default())
     }
 
     pub async fn pages(&self) -> AppResult<Vec<Value>> {
         let acc = self.account()?;
-        let body = self.send(self.req(Method::GET, &format!("/accounts/{}/pages/projects", enc(acc)))).await?;
-        Ok(body.get("result").and_then(Value::as_array).cloned().unwrap_or_default())
+        let body = self
+            .send(self.req(
+                Method::GET,
+                &format!("/accounts/{}/pages/projects", enc(acc)),
+            ))
+            .await?;
+        Ok(body
+            .get("result")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default())
     }
 }
 
 /// Cloudflare ids are hex; reject anything that could alter the path.
 fn enc(s: &str) -> String {
-    s.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect()
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect()
 }

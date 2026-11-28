@@ -1,14 +1,19 @@
 mod agent;
+mod agent_write;
 mod bridge;
 mod clipboard;
 mod cloudflare;
 mod commands;
 mod crypto;
 mod error;
+mod gdrive;
+mod kinds;
 mod model;
 mod monitor;
 mod runner;
+mod sshconfig;
 mod store;
+mod sync;
 mod totp;
 mod vault;
 
@@ -25,6 +30,7 @@ use crate::bridge::Bridge;
 use crate::error::{AppResult, other};
 use crate::runner::RunManager;
 use crate::store::Store;
+use crate::sync::SyncManager;
 use crate::vault::Vault;
 
 const MCP_SCRIPT: &str = include_str!("../../agent/devhub-mcp.mjs");
@@ -34,6 +40,7 @@ pub struct AppState {
     pub runs: Arc<RunManager>,
     pub approvals: Arc<Approvals>,
     pub bridge: Bridge,
+    pub sync: Arc<SyncManager>,
     pub data_dir: PathBuf,
     pub runtime_dir: PathBuf,
     pub mcp_script: PathBuf,
@@ -60,7 +67,8 @@ pub fn register_shortcut(app: &AppHandle, accel: &str) -> AppResult<()> {
     if accel.trim().is_empty() {
         return Ok(());
     }
-    gs.register(accel).map_err(|e| other(format!("không đăng ký được phím tắt '{accel}': {e}")))
+    gs.register(accel)
+        .map_err(|e| other(format!("không đăng ký được phím tắt '{accel}': {e}")))
 }
 
 pub fn lock_now(app: &AppHandle) {
@@ -76,7 +84,12 @@ pub async fn apply_bridge(app: &AppHandle) {
     let st = app.state::<AppState>();
     let cfg = st
         .vault
-        .read(|u| Ok(BridgeCfg { enabled: u.settings.bridge_enabled, port: u.settings.bridge_port }))
+        .read(|u| {
+            Ok(BridgeCfg {
+                enabled: u.settings.bridge_enabled,
+                port: u.settings.bridge_port,
+            })
+        })
         .ok()
         .or_else(|| {
             st.vault
@@ -86,7 +99,10 @@ pub async fn apply_bridge(app: &AppHandle) {
                 .flatten()
                 .and_then(|b| serde_json::from_slice(&b).ok())
         })
-        .unwrap_or(BridgeCfg { enabled: true, port: 47821 });
+        .unwrap_or(BridgeCfg {
+            enabled: true,
+            port: 47821,
+        });
     if let Ok(bytes) = serde_json::to_vec(&cfg) {
         let _ = st.vault.store().set_meta("bridge", &bytes);
     }
@@ -121,7 +137,11 @@ pub async fn apply_bridge(app: &AppHandle) {
 pub async fn run_all_checks(app: &AppHandle) -> AppResult<usize> {
     let st = app.state::<AppState>();
     let items = st.vault.read(|u| {
-        Ok(u.items.values().filter(|i| monitor::is_checkable(i)).cloned().collect::<Vec<_>>())
+        Ok(u.items
+            .values()
+            .filter(|i| monitor::is_checkable(i))
+            .cloned()
+            .collect::<Vec<_>>())
     })?;
     let mut done = 0usize;
     for chunk in items.chunks(4) {
@@ -138,7 +158,9 @@ pub async fn run_all_checks(app: &AppHandle) -> AppResult<usize> {
         }
         let _ = app.emit("checks-updated", ());
     }
-    let _ = st.vault.update_settings(|s| s.last_check_at = model::now_ms());
+    let _ = st
+        .vault
+        .update_settings(|s| s.last_check_at = model::now_ms());
     let _ = app.emit("checks-updated", ());
     Ok(done)
 }
@@ -150,8 +172,16 @@ pub async fn on_unlocked(app: &AppHandle) {
         .read(|u| Ok((u.settings.global_shortcut.clone(), u.settings.last_check_at)))
         .unwrap_or_default();
     let _ = register_shortcut(app, &accel);
+    st.sync.persist_pending(&st.vault);
     apply_bridge(app).await;
     let _ = app.emit("vault-unlocked", ());
+    if sync::load_config(&st.vault).provider != sync::Provider::None {
+        let app2 = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let st = app2.state::<AppState>();
+            let _ = st.sync.sync_now(&app2, &st.vault, None).await;
+        });
+    }
     if model::now_ms() - last_check > 12 * 3600 * 1000 {
         let app2 = app.clone();
         tauri::async_runtime::spawn(async move {
@@ -165,7 +195,10 @@ fn spawn_autolock(app: AppHandle) {
         loop {
             tokio::time::sleep(Duration::from_secs(10)).await;
             let st = app.state::<AppState>();
-            let minutes = st.vault.read(|u| Ok(u.settings.auto_lock_minutes)).unwrap_or(0);
+            let minutes = st
+                .vault
+                .read(|u| Ok(u.settings.auto_lock_minutes))
+                .unwrap_or(0);
             if minutes > 0 && st.vault.idle_secs() > u64::from(minutes) * 60 {
                 lock_now(&app);
             }
@@ -194,6 +227,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         runs: Arc::new(RunManager::default()),
         approvals: Arc::new(Approvals::default()),
         bridge: Bridge::default(),
+        sync: Arc::new(SyncManager::default()),
         data_dir,
         runtime_dir,
         mcp_script,
@@ -203,6 +237,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let _ = register_shortcut(&handle, &model::Settings::default().global_shortcut);
     let h2 = handle.clone();
     tauri::async_runtime::spawn(async move { apply_bridge(&h2).await });
+    sync::spawn_loop(handle.clone());
     spawn_autolock(handle);
     Ok(())
 }
@@ -210,7 +245,9 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main(app)
+        }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(
@@ -274,6 +311,17 @@ pub fn run() {
             commands::list_audit,
             commands::bridge_info,
             commands::restart_bridge,
+            commands::sync_status,
+            commands::sync_configure,
+            commands::sync_detect_folders,
+            commands::gdrive_connect,
+            commands::gdrive_disconnect,
+            commands::sync_now,
+            commands::sync_probe,
+            commands::sync_restore,
+            commands::kind_schemas,
+            commands::ssh_config_scan,
+            commands::ssh_config_import,
         ])
         .build(tauri::generate_context!());
 

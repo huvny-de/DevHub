@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 import { createInterface } from "node:readline";
 
-const VERSION = "0.1.0";
+const VERSION = "0.2.0";
 
 function bridgeFile() {
   if (process.env.DEVHUB_BRIDGE_FILE) return process.env.DEVHUB_BRIDGE_FILE;
@@ -225,6 +225,95 @@ const TOOLS = [
     },
     run: async (a) => JSON.stringify((await call("GET", `/v1/cloudflare/dns${qs(a)}`)).records, null, 2),
   },
+  {
+    name: "devhub_kinds",
+    description:
+      "List the item kinds DevHub stores (ssh, domain, cloudflare, account, server, database, apikey, env, command, repo, link, note) with their standard field keys and which are secret. Read before devhub_save_item.",
+    inputSchema: { type: "object", properties: {} },
+    run: async () =>
+      (await call("GET", "/v1/kinds")).kinds
+        .map(
+          (k) =>
+            `${k.kind} — ${k.label} (section mặc định: ${k.defaultSection})${k.hint ? `\n    ${k.hint}` : ""}\n    fields: ${
+              k.fields.map((f) => `${f.key}${f.secret ? " [secret]" : ""}`).join(", ") || "(tự do)"
+            }`
+        )
+        .join("\n"),
+  },
+  {
+    name: "devhub_save_item",
+    description:
+      "Create or update a resource in a DevHub project (server, domain, account, API key, env vars, command, link, note…). Use it to record infrastructure details the user gives you or that you discover, so they are stored encrypted in DevHub. " +
+      "Create: give kind + title + fields. Update: give `item` (id or title) and only what changes; fields are merged by key, `removeFields` deletes keys. " +
+      "Credentials go in fields (secret ones are stored encrypted and never shown back). For a .env file use kind=env with one field per variable. " +
+      "Depending on the project's policy the user may have to approve the change in DevHub; overwriting an existing secret always needs approval.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...projectProp,
+        item: { type: "string", description: "Existing item id or title to update. Omit to create a new item." },
+        kind: { type: "string", description: "Required when creating. See devhub_kinds." },
+        title: { type: "string" },
+        section: { type: "string", description: "Layer, e.g. Frontend, Backend, Hosting, Domain, DevOps, Database, Accounts." },
+        tags: { type: "array", items: { type: "string" } },
+        notes: { type: "string" },
+        fields: {
+          type: "array",
+          description: "Fields to set. Keys from devhub_kinds are preferred (e.g. host, user, key_path for ssh).",
+          items: {
+            type: "object",
+            properties: {
+              key: { type: "string" },
+              value: { type: "string" },
+              secret: { type: "boolean", description: "Mark as secret (password, token, key…)." },
+              label: { type: "string" },
+            },
+            required: ["key", "value"],
+          },
+        },
+        removeFields: { type: "array", items: { type: "string" }, description: "Field keys to delete (update only)." },
+        linkProjects: {
+          type: "array",
+          items: { type: "string" },
+          description: "Other projects that share this item (e.g. one Cloudflare account used by several projects).",
+        },
+      },
+    },
+    run: async (a) => {
+      const r = await call("POST", "/v1/item/save", a);
+      return `${r.created ? "Đã tạo" : "Đã cập nhật"} item:\n${JSON.stringify(r.item, null, 2)}`;
+    },
+  },
+  {
+    name: "devhub_delete_item",
+    description: "Delete a resource from a DevHub project. Always requires the user's approval.",
+    inputSchema: {
+      type: "object",
+      properties: { ...projectProp, item: { type: "string", description: "Item id or title." } },
+      required: ["item"],
+    },
+    run: async (a) => `Đã xóa: ${(await call("POST", "/v1/item/delete", a)).deleted}`,
+  },
+  {
+    name: "devhub_save_project",
+    description:
+      "Create a new DevHub project (omit `project`, give `name`) or update an existing one's name, group, description, local repo path or agent instructions. Creating a project always needs the user's approval; new projects start with the 'ask' agent policy.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        project: { type: "string", description: "Existing project id or name to update. Omit to create." },
+        name: { type: "string" },
+        group: { type: "string", description: "Workspace / client, e.g. Cá nhân, Khách hàng A." },
+        description: { type: "string" },
+        repoPath: { type: "string", description: "Absolute path of the local git repo." },
+        agentNotes: { type: "string", description: "Instructions for agents working on this project (changing it needs approval)." },
+      },
+    },
+    run: async (a) => {
+      const r = await call("POST", "/v1/project/save", a);
+      return `${r.created ? "Đã tạo" : "Đã cập nhật"} project: ${JSON.stringify(r.project, null, 2)}`;
+    },
+  },
 ];
 
 // ---------------- MCP stdio server ----------------
@@ -252,7 +341,7 @@ function startMcp() {
             capabilities: { tools: {} },
             serverInfo: { name: "devhub", version: VERSION },
             instructions:
-              "DevHub manages the user's projects, servers, domains and cloud accounts. Start with devhub_context to learn the active project's infrastructure. Use devhub_run / devhub_wrangler / devhub_ssh_exec to act with the right credentials; secrets are injected, not revealed.",
+              "DevHub manages the user's projects, servers, domains and cloud accounts. Start with devhub_context to learn the active project's infrastructure. Use devhub_run / devhub_wrangler / devhub_ssh_exec to act with the right credentials; secrets are injected, not revealed. When the user gives you infrastructure details or credentials to keep, store them with devhub_save_item (see devhub_kinds) instead of writing them to files.",
           });
           break;
         case "ping":
@@ -325,6 +414,18 @@ async function cli(args) {
     case "dns":
       out = await byName("devhub_cloudflare_dns").run({ ...opts, zone: more[0] });
       break;
+    case "kinds":
+      out = await byName("devhub_kinds").run({});
+      break;
+    case "save-item":
+      out = await byName("devhub_save_item").run({ ...(opts.project ? { project: opts.project } : {}), ...JSON.parse(more.join(" ") || "{}") });
+      break;
+    case "delete-item":
+      out = await byName("devhub_delete_item").run({ ...opts, item: more.join(" ") });
+      break;
+    case "save-project":
+      out = await byName("devhub_save_project").run(JSON.parse(more.join(" ") || "{}"));
+      break;
     default:
       out = `DevHub CLI
   status                         trạng thái app / project active
@@ -335,6 +436,10 @@ async function cli(args) {
   wrangler <args...>             npx wrangler với tài khoản Cloudflare của project
   secret <item> <field>          lấy secret (cần duyệt)
   zones | dns <zone>             Cloudflare
+  kinds                          các loại item và field chuẩn
+  save-item '<json>'             tạo / sửa item, VD: '{"kind":"ssh","title":"VPS","fields":[{"key":"host","value":"1.2.3.4"}]}'
+  delete-item <item>             xóa item (cần duyệt)
+  save-project '<json>'          tạo / sửa project, VD: '{"name":"Shop","repoPath":"C:\\code\\shop"}'
 Tùy chọn: --project <tên|id>  --timeout <giây>`;
   }
   process.stdout.write(out + "\n");
