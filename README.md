@@ -111,7 +111,7 @@ node devhub-mcp.mjs cli save-item '{"kind":"domain","title":"example.com","field
 
 ## Đồng bộ Google Drive (mã hóa)
 
-**Cài đặt → Đồng bộ mã hóa.** Toàn bộ vault (dự án, tài nguyên, secret, các xóa) được đóng gói và mã hóa bằng master password trước khi rời máy, ghi thành 1 file `devhub-sync.dhv`. Cloud chỉ thấy file nhị phân + tham số Argon2 / salt.
+**Cài đặt → Đồng bộ mã hóa.** Toàn bộ vault (dự án, tài nguyên, secret, các xóa) được đóng gói và mã hóa bằng master password trước khi rời máy, ghi thành 1 file `devhub-sync.dhv`. Cloud chỉ thấy file nhị phân + tham số Argon2 / salt (được xác thực cùng ciphertext, không sửa được).
 
 Hai cách:
 
@@ -129,6 +129,8 @@ Cách hoạt động:
 ## Bảo mật
 
 - Master password → Argon2id (64 MiB, 3 vòng) → khóa 256-bit. Mỗi bản ghi mã hóa riêng bằng XChaCha20-Poly1305, id bản ghi làm associated data. SQLite không chứa plaintext (trừ cấu hình cổng bridge).
+- **Master password tối thiểu 12 ký tự và phải qua kiểm tra độ mạnh zxcvbn (điểm ≥ 3/4)** khi tạo vault hoặc đổi mật khẩu — vì ai đọc được file đồng bộ có thể đoán mật khẩu offline. Vault cũ có mật khẩu yếu vẫn mở được, nhưng mục Đồng bộ sẽ cảnh báo cho tới khi đổi.
+- File đồng bộ định dạng v2: toàn bộ header (vault id, salt, tham số Argon2, key epoch, phiên bản) là associated data của ciphertext — sửa bất kỳ trường nào thì file không mở được. File v1 cũ vẫn đọc được; lần đồng bộ kế tiếp ghi lại thành v2 (máy chạy DevHub cũ cần cập nhật để đọc).
 - **Quên master password = mất dữ liệu.** Hãy xuất backup định kỳ (Cài đặt → Sao lưu; file backup vẫn được mã hóa).
 - Tự khóa sau N phút không thao tác (mặc định 15). Khi khóa: xóa khóa khỏi RAM, từ chối mọi yêu cầu agent đang chờ, xóa file private key tạm.
 - Private key dán vào vault được ghi ra file tạm trong `%APPDATA%\com.devhub.desktop\runtime\keys` khi cần dùng và bị xóa khi khóa / thoát app.

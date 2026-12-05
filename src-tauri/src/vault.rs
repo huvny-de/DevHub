@@ -1,7 +1,7 @@
 //! The unlocked, in-memory view of the encrypted store.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::Instant;
 
@@ -114,6 +114,9 @@ pub struct Vault {
     last_activity: Mutex<Instant>,
     /// ms timestamp of the latest change not yet pushed by sync (0 = nothing pending).
     last_change: AtomicI64,
+    /// The master password used to open this session fails the current strength policy
+    /// (vaults created before it existed). Memory only — never written to disk.
+    weak_password: AtomicBool,
 }
 
 impl Vault {
@@ -123,6 +126,7 @@ impl Vault {
             inner: RwLock::new(None),
             last_activity: Mutex::new(Instant::now()),
             last_change: AtomicI64::new(0),
+            weak_password: AtomicBool::new(false),
         }
     }
 
@@ -213,7 +217,7 @@ impl Vault {
         if self.is_initialized()? {
             return Err(AppError::AlreadyInitialized);
         }
-        validate_password(password)?;
+        crate::password::require_strong(password)?;
         let params = KdfParams::default();
         let salt = crypto::random_bytes::<16>()?;
         let key = crypto::derive_key(password, &salt, &params)?;
@@ -260,6 +264,7 @@ impl Vault {
 
     pub fn unlock(&self, password: &str) -> AppResult<()> {
         let key = self.derive_existing(password)?;
+        self.note_password(password);
         let mut projects = HashMap::new();
         let mut items = HashMap::new();
         let mut checks = HashMap::new();
@@ -300,16 +305,29 @@ impl Vault {
         if let Ok(mut g) = self.inner.write() {
             *g = None;
         }
+        self.weak_password.store(false, Ordering::SeqCst);
+    }
+
+    /// Remember whether `password` (now the master password) is below the strength policy.
+    pub fn note_password(&self, password: &str) {
+        self.weak_password
+            .store(!crate::password::check(password).ok, Ordering::SeqCst);
+    }
+
+    /// The master password of the open session is weak (see [`crate::password`]).
+    pub fn weak_password(&self) -> bool {
+        self.is_unlocked() && self.weak_password.load(Ordering::SeqCst)
     }
 
     pub fn change_password(&self, old: &str, new: &str) -> AppResult<()> {
-        validate_password(new)?;
+        crate::password::require_strong(new)?;
         self.derive_existing(old)?;
         let params = KdfParams::default();
         let salt = crypto::random_bytes::<16>()?;
         let new_key = crypto::derive_key(new, &salt, &params)?;
         let vault_id = self.vault_id()?;
         self.rekey(new_key, &params, &salt, now_ms(), &vault_id)?;
+        self.note_password(new);
         self.mark_dirty();
         Ok(())
     }
@@ -607,10 +625,6 @@ impl Vault {
 
 // ---------- sync ----------
 
-fn sync_aad(vault_id: &str) -> Vec<u8> {
-    format!("devhub-sync:{vault_id}").into_bytes()
-}
-
 fn same<T: serde::Serialize>(a: &T, b: &T) -> bool {
     matches!((serde_json::to_value(a), serde_json::to_value(b)), (Ok(x), Ok(y)) if x == y)
 }
@@ -623,7 +637,7 @@ pub fn open_envelope_with_password(
     let salt = env.salt_bytes()?;
     let key = crypto::derive_key(password, &salt, &env.kdf)?;
     let plain = key
-        .open(&sync_aad(&env.vault_id), &env.payload_bytes()?)
+        .open(&env.aad()?, &env.payload_bytes()?)
         .map_err(|_| AppError::WrongPassword)?;
     let data: SyncData = serde_json::from_slice(&plain)?;
     Ok((key, data))
@@ -655,9 +669,11 @@ impl Vault {
         let vault_id = self.vault_id()?;
         let key_epoch = self.key_epoch()?;
         let (kdf, salt) = self.kdf_and_salt()?;
-        let payload =
-            self.read(|u| u.key.seal(&sync_aad(&vault_id), &serde_json::to_vec(data)?))?;
-        Envelope::new(vault_id, key_epoch, kdf, &salt, &payload).to_bytes()
+        let mut env = Envelope::new(vault_id, key_epoch, kdf, &salt);
+        let aad = env.aad()?;
+        let payload = self.read(|u| u.key.seal(&aad, &serde_json::to_vec(data)?))?;
+        env.set_payload(&payload);
+        env.to_bytes()
     }
 
     /// `Some` when the envelope was written with this vault's current key (or one it replaced this session).
@@ -667,6 +683,7 @@ impl Vault {
         }
         let (_, salt) = self.kdf_and_salt()?;
         let env_salt = env.salt_bytes()?;
+        let aad = env.aad()?;
         let plain = self.read(|u| {
             let key = if env_salt == salt {
                 Some(&u.key)
@@ -676,7 +693,7 @@ impl Vault {
                     .find(|(s, _)| *s == env_salt)
                     .map(|(_, k)| k)
             };
-            key.map(|k| k.open(&sync_aad(&env.vault_id), &env.payload_bytes()?))
+            key.map(|k| k.open(&aad, &env.payload_bytes()?))
                 .transpose()
         })?;
         plain
@@ -812,6 +829,7 @@ impl Vault {
             return Err(AppError::AlreadyInitialized);
         }
         let (key, data) = open_envelope_with_password(env, password)?;
+        self.note_password(password);
         let salt = env.salt_bytes()?;
         let mut settings = Settings::default();
         if data.shared.updated_at > 0 {
@@ -871,18 +889,61 @@ fn check_id(item_id: &str) -> String {
     format!("check:{item_id}")
 }
 
-fn validate_password(pw: &str) -> AppResult<()> {
-    if pw.chars().count() < 8 {
-        return Err(AppError::Invalid(
-            "master password tối thiểu 8 ký tự".into(),
-        ));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp_vault(pw: &str) -> (Vault, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("devhub-test-{}", uuid::Uuid::new_v4()));
+        let vault = Vault::new(Store::open(&dir.join("vault.db")).unwrap());
+        vault.init(pw).unwrap();
+        (vault, dir)
+    }
+
+    #[test]
+    fn weak_master_password_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("devhub-test-{}", uuid::Uuid::new_v4()));
+        let vault = Vault::new(Store::open(&dir.join("vault.db")).unwrap());
+        assert!(matches!(vault.init("password1234"), Err(AppError::Invalid(_))));
+        assert!(!vault.is_initialized().unwrap());
+        drop(vault);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sync_envelope_header_is_authenticated() {
+        let (vault, dir) = temp_vault("violet-tractor-moss-ledger-87");
+        let data = vault.export_sync().unwrap();
+        let bytes = vault.seal_envelope(&data).unwrap();
+        let env = Envelope::parse(&bytes).unwrap();
+        assert_eq!(env.version, 2);
+        assert!(vault.open_envelope(&env).unwrap().is_some());
+
+        // Any header change must break authentication, not be trusted silently.
+        let mut t = env.clone();
+        t.key_epoch += 1;
+        assert!(vault.open_envelope(&t).is_err());
+        let mut t = env.clone();
+        t.kdf.t += 1;
+        assert!(vault.open_envelope(&t).is_err());
+        let mut t = env.clone();
+        t.version = 1; // downgrade to the legacy AAD
+        assert!(vault.open_envelope(&t).is_err());
+
+        // Files written by the previous format (AAD = vault id only) still open.
+        let mut legacy = env.clone();
+        legacy.version = 1;
+        let aad = legacy.aad().unwrap();
+        let payload = vault
+            .read(|u| u.key.seal(&aad, &serde_json::to_vec(&data)?))
+            .unwrap();
+        legacy.set_payload(&payload);
+        assert!(vault.open_envelope(&legacy).unwrap().is_some());
+
+        vault.lock();
+        drop(vault);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn env_names() {

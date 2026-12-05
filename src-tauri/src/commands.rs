@@ -89,6 +89,12 @@ pub async fn vault_change_password(
         .map_err(|e| other(e.to_string()))?
 }
 
+/// Strength of a candidate master password (live meter in the UI; no vault access).
+#[tauri::command]
+pub fn password_check(password: String) -> crate::password::PasswordCheck {
+    crate::password::check(&password)
+}
+
 #[tauri::command]
 pub fn touch(st: State<'_, AppState>) {
     st.vault.touch();

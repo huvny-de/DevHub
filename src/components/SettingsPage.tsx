@@ -3,6 +3,7 @@ import { Download, KeyRound } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { api, type Settings } from "../lib/api";
 import { useStore } from "../store";
+import { PasswordMeter, usePasswordCheck } from "./PasswordStrength";
 import { SyncSettings } from "./SyncSettings";
 import { Button, Label, Toggle } from "./ui";
 
@@ -26,6 +27,8 @@ export function SettingsPage() {
   const [sections, setSections] = useState("");
   const [pw, setPw] = useState({ old: "", next: "", again: "" });
   const [busy, setBusy] = useState(false);
+  const loadSync = useStore((s) => s.loadSync);
+  const pwCheck = usePasswordCheck(pw.next);
 
   useEffect(() => {
     setDraft(settings);
@@ -57,6 +60,7 @@ export function SettingsPage() {
     try {
       await api.vaultChangePassword(pw.old, pw.next);
       setPw({ old: "", next: "", again: "" });
+      loadSync();
       toast("Đã đổi master password và mã hóa lại toàn bộ vault. Máy khác sẽ được hỏi mật khẩu mới khi đồng bộ.");
     } catch (e) {
       fail(e);
@@ -156,10 +160,14 @@ export function SettingsPage() {
         <Section title="Đổi master password" desc="Toàn bộ dữ liệu được mã hóa lại bằng khóa mới. Nhật ký hoạt động sẽ bị xóa.">
           <div className="grid grid-cols-3 gap-3">
             <input type="password" className="field-input" placeholder="Mật khẩu hiện tại" value={pw.old} onChange={(e) => setPw({ ...pw, old: e.target.value })} />
-            <input type="password" className="field-input" placeholder="Mật khẩu mới (≥ 8)" value={pw.next} onChange={(e) => setPw({ ...pw, next: e.target.value })} />
+            <input type="password" className="field-input" placeholder="Mật khẩu mới (≥ 12)" value={pw.next} onChange={(e) => setPw({ ...pw, next: e.target.value })} />
             <input type="password" className="field-input" placeholder="Nhập lại" value={pw.again} onChange={(e) => setPw({ ...pw, again: e.target.value })} />
           </div>
-          <Button className="mt-3" onClick={changePw} disabled={busy || !pw.old || pw.next.length < 8}>
+          <div className="mt-2 grid grid-cols-3 gap-3">
+            <PasswordMeter check={pwCheck} className="col-start-2" />
+            {pw.again && pw.next !== pw.again && <div className="text-[11.5px] text-amber-300">Chưa khớp</div>}
+          </div>
+          <Button className="mt-3" onClick={changePw} disabled={busy || !pw.old || !pwCheck?.ok || pw.next !== pw.again}>
             <KeyRound size={14} /> Đổi mật khẩu
           </Button>
         </Section>

@@ -1,5 +1,5 @@
 import { open } from "@tauri-apps/plugin-dialog";
-import { Cloud, CloudAlert, ExternalLink, FolderOpen, HardDrive, Loader2, LogOut, RefreshCw } from "lucide-react";
+import { Cloud, CloudAlert, ExternalLink, FolderOpen, HardDrive, Loader2, LogOut, RefreshCw, ShieldAlert } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api, errorCode, errorMessage, type SyncProvider, type SyncStatus } from "../lib/api";
 import { useStore } from "../store";
@@ -264,6 +264,15 @@ export function SyncSettings() {
 
       {provider === "gdrive" && <GDriveConnect status={status} onChange={set} />}
       {provider === "folder" && <FolderPicker value={status.folder} onPick={(f) => configure("folder", f)} />}
+      {provider !== "none" && status.weakPassword && (
+        <div className="mt-3 flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/[0.06] px-3 py-2 text-[12.5px] text-amber-200/90">
+          <ShieldAlert size={14} className="mt-0.5 shrink-0" />
+          <span>
+            Master password hiện tại yếu. Ai đọc được file đồng bộ (ví dụ chiếm được tài khoản Google) có thể đoán mật khẩu
+            offline không giới hạn. Hãy đổi sang passphrase mạnh ở mục <b>Đổi master password</b> bên dưới.
+          </span>
+        </div>
+      )}
       {provider === "none" && (
         <p className="text-[12.5px] text-muted">
           Vault chỉ nằm trên máy này. Bật đồng bộ để dùng trên nhiều máy và có bản sao an toàn trên cloud.

@@ -2,20 +2,9 @@ import { CloudDownload, Loader2, Lock, ShieldCheck } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { api, errorMessage } from "../lib/api";
 import { useStore } from "../store";
+import { PasswordMeter, usePasswordCheck } from "./PasswordStrength";
 import { RestorePanel } from "./SyncSettings";
 import { Button } from "./ui";
-
-function strength(pw: string): { score: number; label: string } {
-  let s = 0;
-  if (pw.length >= 8) s++;
-  if (pw.length >= 12) s++;
-  if (pw.length >= 16) s++;
-  if (/[A-Z]/.test(pw) && /[a-z]/.test(pw)) s++;
-  if (/\d/.test(pw)) s++;
-  if (/[^A-Za-z0-9]/.test(pw)) s++;
-  const score = Math.min(4, Math.floor((s * 4) / 6));
-  return { score, label: ["Rất yếu", "Yếu", "Tạm", "Tốt", "Mạnh"][score] };
-}
 
 export function LockScreen({ mode }: { mode: "setup" | "locked" }) {
   const refresh = useStore((s) => s.refresh);
@@ -29,8 +18,8 @@ export function LockScreen({ mode }: { mode: "setup" | "locked" }) {
 
   useEffect(() => inputRef.current?.focus(), [mode]);
 
-  const st = strength(pw);
-  const canSubmit = mode === "locked" ? pw.length > 0 : pw.length >= 8 && pw === pw2;
+  const check = usePasswordCheck(mode === "setup" ? pw : "");
+  const canSubmit = mode === "locked" ? pw.length > 0 : !!check?.ok && pw === pw2;
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -89,28 +78,14 @@ export function LockScreen({ mode }: { mode: "setup" | "locked" }) {
           ref={inputRef}
           type="password"
           className="field-input mb-2 h-10"
-          placeholder="Master password"
+          placeholder={mode === "setup" ? "Master password (≥ 12 ký tự)" : "Master password"}
           value={pw}
           onChange={(e) => setPw(e.target.value)}
           autoComplete="current-password"
         />
         {mode === "setup" && (
           <>
-            <div className="mb-3 flex items-center gap-2">
-              <div className="flex flex-1 gap-1">
-                {[0, 1, 2, 3].map((i) => (
-                  <div
-                    key={i}
-                    className={`h-1 flex-1 rounded-full ${
-                      pw && i < Math.max(1, st.score)
-                        ? ["bg-red-500", "bg-red-500", "bg-amber-500", "bg-emerald-500", "bg-emerald-400"][st.score]
-                        : "bg-line"
-                    }`}
-                  />
-                ))}
-              </div>
-              <span className="w-14 text-right text-[11px] text-muted">{pw ? st.label : ""}</span>
-            </div>
+            <PasswordMeter check={check} className="mb-3" />
             <input
               type="password"
               className="field-input mb-2 h-10"
@@ -121,7 +96,8 @@ export function LockScreen({ mode }: { mode: "setup" | "locked" }) {
             />
             {pw2 && pw !== pw2 && <div className="mb-2 text-[12px] text-amber-300">Hai mật khẩu chưa khớp</div>}
             <p className="mb-3 text-[12px] leading-relaxed text-muted">
-              Toàn bộ dữ liệu được mã hóa bằng khóa sinh từ mật khẩu này (Argon2id + XChaCha20-Poly1305).{" "}
+              Toàn bộ dữ liệu được mã hóa bằng khóa sinh từ mật khẩu này (Argon2id + XChaCha20-Poly1305). Nên dùng passphrase
+              4–5 từ ngẫu nhiên — dễ nhớ mà khó đoán.{" "}
               <span className="text-amber-300">Quên mật khẩu = mất dữ liệu</span>, không có cách khôi phục.
             </p>
           </>

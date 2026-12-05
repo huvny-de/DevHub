@@ -4,7 +4,9 @@
 //! serialized, sealed with the master key and written as one envelope file to a
 //! remote: the hidden Google Drive app folder, or any folder a sync client
 //! (Google Drive for desktop, OneDrive, Dropbox…) mirrors. Remote never sees
-//! plaintext; only the KDF parameters, salt and vault id are readable.
+//! plaintext; only the KDF parameters, salt and vault id are readable — and since
+//! format v2 they are bound to the ciphertext as associated data, so they cannot
+//! be altered without the file failing to open.
 //!
 //! Merge is per record, last-writer-wins on `updated_at`, with tombstones for
 //! deletions. Duplicate / conflict copies of the sync file are merged and removed.
@@ -31,7 +33,8 @@ use crate::vault::{self, Vault};
 pub const FILE_PREFIX: &str = "devhub-sync";
 pub const FILE_NAME: &str = "devhub-sync.dhv";
 const FORMAT: &str = "devhub-sync";
-const VERSION: u32 = 1;
+/// v1: AAD = vault id only. v2: AAD = the whole header (see [`Envelope::aad`]).
+const VERSION: u32 = 2;
 const TOMBSTONE_TTL_MS: i64 = 180 * 24 * 3600 * 1000;
 const META_CONFIG: &str = "sync";
 const SECRET_REFRESH: &str = "gdrive_refresh";
@@ -91,13 +94,8 @@ pub struct Envelope {
 }
 
 impl Envelope {
-    pub fn new(
-        vault_id: String,
-        key_epoch: i64,
-        kdf: KdfParams,
-        salt: &[u8],
-        payload: &[u8],
-    ) -> Self {
+    /// Header of a new envelope (current format); seal with [`Envelope::aad`], then [`Envelope::set_payload`].
+    pub fn new(vault_id: String, key_epoch: i64, kdf: KdfParams, salt: &[u8]) -> Self {
         Self {
             format: FORMAT.into(),
             version: VERSION,
@@ -105,8 +103,31 @@ impl Envelope {
             key_epoch,
             kdf,
             salt: B64.encode(salt),
-            payload: B64.encode(payload),
+            payload: String::new(),
         }
+    }
+
+    pub fn set_payload(&mut self, payload: &[u8]) {
+        self.payload = B64.encode(payload);
+    }
+
+    /// Associated data the payload is sealed with. From v2 it covers every header
+    /// field, so a tampered salt / KDF cost / key epoch / version fails authentication
+    /// instead of silently steering key derivation or which side wins a password change.
+    pub fn aad(&self) -> AppResult<Vec<u8>> {
+        if self.version < 2 {
+            return Ok(format!("devhub-sync:{}", self.vault_id).into_bytes());
+        }
+        Ok(serde_json::to_vec(&(
+            &self.format,
+            self.version,
+            &self.vault_id,
+            self.key_epoch,
+            self.kdf.m_kib,
+            self.kdf.t,
+            self.kdf.p,
+            &self.salt,
+        ))?)
     }
 
     pub fn parse(bytes: &[u8]) -> AppResult<Self> {
@@ -298,6 +319,9 @@ pub struct SyncStatus {
     pub needs_password: bool,
     pub remote_device: Option<String>,
     pub pending_changes: bool,
+    /// The master password is below the strength policy: the sync file is exposed to
+    /// offline guessing by whoever can read the remote.
+    pub weak_password: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -510,6 +534,7 @@ impl SyncManager {
             needs_password,
             remote_device,
             pending_changes: vault.pending_change_at() > 0,
+            weak_password: vault.weak_password(),
         }
     }
 
@@ -759,6 +784,10 @@ impl SyncManager {
                 }
                 Err(e) => return Err(e),
             };
+            // Rewrite older formats (e.g. v1, unauthenticated header) even when nothing changed.
+            if env.version < VERSION {
+                needs_push = true;
+            }
             let data = match vault.open_envelope(&env)? {
                 Some(d) => {
                     // Sealed with a key replaced this session: re-seal with the current one.
@@ -779,6 +808,9 @@ impl SyncManager {
                         env.vault_id == vault.vault_id()? && env.key_epoch < vault.key_epoch()?;
                     if !older_same_vault {
                         vault.adopt_envelope_key(&env, key)?;
+                        if let Some(pw) = &password {
+                            vault.note_password(pw);
+                        }
                         report.adopted_remote_key = true;
                     }
                     needs_push = true;

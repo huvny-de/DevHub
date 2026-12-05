@@ -73,6 +73,18 @@ export interface SyncStatus {
   needsPassword: boolean;
   remoteDevice: string | null;
   pendingChanges: boolean;
+  /** Master password of this session is below the strength policy. */
+  weakPassword: boolean;
+}
+
+export interface PasswordCheck {
+  /** 0–4 (zxcvbn). */
+  score: number;
+  /** Meets the policy for a new master password. */
+  ok: boolean;
+  /** Rough offline guessing time, Vietnamese. */
+  crackTime: string;
+  problems: string[];
 }
 
 export interface SyncReport {
@@ -221,6 +233,7 @@ export const api = {
   vaultUnlock: (password: string) => invoke<void>("vault_unlock", { password }),
   vaultLock: () => invoke<void>("vault_lock"),
   vaultChangePassword: (old: string, next: string) => invoke<void>("vault_change_password", { old, new: next }),
+  passwordCheck: (password: string) => invoke<PasswordCheck>("password_check", { password }),
   touch: () => invoke<void>("touch"),
   snapshot: () => invoke<Snapshot>("get_snapshot"),
   exportBackup: (path: string) => invoke<void>("export_backup", { path }),

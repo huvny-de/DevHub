@@ -10,6 +10,7 @@ mod gdrive;
 mod kinds;
 mod model;
 mod monitor;
+mod password;
 mod runner;
 mod sshconfig;
 mod store;
@@ -270,6 +271,7 @@ pub fn run() {
             commands::touch,
             commands::get_snapshot,
             commands::export_backup,
+            commands::password_check,
             commands::save_project,
             commands::delete_project,
             commands::save_item,
