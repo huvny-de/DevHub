@@ -180,7 +180,10 @@ export function ProjectView({ id, tab: initialTab }: { id: string; tab?: Tab }) 
           {cfItems.length > 0 && tabBtn("cloudflare", <><Cloud size={14} /> Cloudflare</>)}
           {tabBtn("agent", <><Bot size={14} /> Agent context</>)}
           <span className="ml-auto pb-2 text-[11.5px] text-faint" title={policy?.desc}>
-            Agent: <span className="text-muted">{policy?.label}</span>
+            Agent:{" "}
+            <span className={project.agentPolicy === "full" ? "font-medium text-red-300" : "text-muted"}>
+              {policy?.label}
+            </span>
           </span>
         </div>
       </header>

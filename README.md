@@ -73,10 +73,10 @@ Tools agent nhận được:
 | `devhub_wrangler` | `npx wrangler …` với tài khoản Cloudflare của dự án |
 | `devhub_ssh_exec` | Chạy lệnh trên server qua SSH key |
 | `devhub_cloudflare_zones` / `_dns` | Đọc zones và DNS |
-| `devhub_get_secret` | Lấy 1 giá trị secret — **luôn phải duyệt** |
+| `devhub_get_secret` | Lấy 1 giá trị secret — phải duyệt (trừ dự án `Toàn quyền`) |
 | `devhub_kinds` | Các loại tài nguyên và field chuẩn (để agent nhập đúng chỗ) |
 | `devhub_save_item` | **Nhập liệu giùm**: tạo / sửa server, domain, tài khoản, API key, `.env`… |
-| `devhub_delete_item` | Xóa tài nguyên — **luôn phải duyệt** |
+| `devhub_delete_item` | Xóa tài nguyên — phải duyệt (trừ dự án `Toàn quyền`) |
 | `devhub_save_project` | Tạo dự án mới (luôn phải duyệt) / sửa tên, repo, mô tả, hướng dẫn |
 
 **Chuyển dự án**: đặt dự án active trong app (nút ★ hoặc `Ctrl+K` → `Shift+Enter`); agent không truyền `project` sẽ tự làm việc với dự án đó. Agent cũng có thể truyền `project` theo tên.
@@ -87,6 +87,7 @@ Tools agent nhận được:
 - `Chỉ đọc` — chỉ đọc context.
 - `Hỏi trước` (mặc định) — mỗi lệnh / SSH / secret bật hộp duyệt trong DevHub (có tùy chọn tự cho phép 10 phút – 2 giờ).
 - `Tự động` — chạy lệnh & SSH không cần duyệt; secret vẫn phải duyệt.
+- `Toàn quyền` — **không hỏi gì cả**: chạy lệnh, SSH, đọc secret, thêm / sửa / ghi đè / xóa item, sửa hướng dẫn cho agent đều tự chạy. App hỏi xác nhận khi bạn bật mức này. Item “Ẩn với AI agent” vẫn bị ẩn, agent vẫn không đổi được quyền của dự án, và tạo dự án mới vẫn cần duyệt (dự án mới luôn bắt đầu ở `Hỏi trước`). Mọi hành động vẫn vào nhật ký; lần đọc secret được ghi `auto (full access)`.
 
 Item có thể bật **“Ẩn với AI agent”**. Mọi hành động của agent được ghi vào nhật ký (mã hóa) ở trang Agent.
 
@@ -97,7 +98,7 @@ Chỉ cần nói với agent, VD: *“lưu VPS mới 203.0.113.5, user root, key
 - Field như password / token / key / private_key tự được đánh dấu bí mật, kể cả khi agent quên.
 - Agent có thể đánh dấu một field là bí mật nhưng **không bao giờ bỏ** đánh dấu được (tránh lộ secret qua context).
 - Agent không đổi được quyền agent của dự án, không thấy / sửa được item “Ẩn với AI agent”.
-- Dự án `Tự động`: thêm/sửa không cần duyệt; **ghi đè hoặc xóa secret đang có, xóa item, sửa hướng dẫn cho agent, tạo dự án** luôn cần duyệt.
+- Dự án `Tự động`: thêm/sửa không cần duyệt; **ghi đè hoặc xóa secret đang có, xóa item, sửa hướng dẫn cho agent** cần duyệt. Dự án `Toàn quyền`: không cần duyệt. **Tạo dự án** luôn cần duyệt.
 - Nếu bạn sửa cùng item trong lúc hộp duyệt đang mở, thay đổi của agent bị hủy (agent được báo đọc lại).
 
 CLI cho script hoặc agent không hỗ trợ MCP:

@@ -242,6 +242,9 @@ fn policy_text(p: AgentPolicy) -> &'static str {
         AgentPolicy::Auto => {
             "auto — chạy lệnh / ssh / thêm-sửa dữ liệu không cần duyệt; đọc secret, xóa, ghi đè secret vẫn cần duyệt"
         }
+        AgentPolicy::Full => {
+            "full — toàn quyền: chạy lệnh / ssh / đọc secret / thêm-sửa-xóa dữ liệu đều không cần duyệt"
+        }
     }
 }
 
@@ -329,7 +332,12 @@ pub fn context_markdown(u: &Unlocked, project: &Project) -> String {
             }
             if !secrets.is_empty() {
                 s.push_str(&format!(
-                    "  - secrets stored (fetch with devhub_get_secret, needs approval): {}\n",
+                    "  - secrets stored (fetch with devhub_get_secret{}): {}\n",
+                    if project.agent_policy == AgentPolicy::Full {
+                        ""
+                    } else {
+                        ", needs approval"
+                    },
                     secrets.join(", ")
                 ));
             }

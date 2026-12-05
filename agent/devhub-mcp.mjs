@@ -190,7 +190,7 @@ const TOOLS = [
   {
     name: "devhub_get_secret",
     description:
-      "Reveal one secret field (password, token, key). ALWAYS requires the user's explicit approval. Prefer devhub_run / devhub_ssh_exec which use secrets without revealing them.",
+      "Reveal one secret field (password, token, key). Requires the user's explicit approval unless the project has the 'full' access policy. Prefer devhub_run / devhub_ssh_exec which use secrets without revealing them.",
     inputSchema: {
       type: "object",
       properties: {
@@ -246,7 +246,7 @@ const TOOLS = [
       "Create or update a resource in a DevHub project (server, domain, account, API key, env vars, command, link, note…). Use it to record infrastructure details the user gives you or that you discover, so they are stored encrypted in DevHub. " +
       "Create: give kind + title + fields. Update: give `item` (id or title) and only what changes; fields are merged by key, `removeFields` deletes keys. " +
       "Credentials go in fields (secret ones are stored encrypted and never shown back). For a .env file use kind=env with one field per variable. " +
-      "Depending on the project's policy the user may have to approve the change in DevHub; overwriting an existing secret always needs approval.",
+      "Depending on the project's policy the user may have to approve the change in DevHub; overwriting an existing secret needs approval unless the project has the 'full' access policy.",
     inputSchema: {
       type: "object",
       properties: {
@@ -286,7 +286,7 @@ const TOOLS = [
   },
   {
     name: "devhub_delete_item",
-    description: "Delete a resource from a DevHub project. Always requires the user's approval.",
+    description: "Delete a resource from a DevHub project. Requires the user's approval unless the project has the 'full' access policy.",
     inputSchema: {
       type: "object",
       properties: { ...projectProp, item: { type: "string", description: "Item id or title." } },
@@ -306,7 +306,7 @@ const TOOLS = [
         group: { type: "string", description: "Workspace / client, e.g. Cá nhân, Khách hàng A." },
         description: { type: "string" },
         repoPath: { type: "string", description: "Absolute path of the local git repo." },
-        agentNotes: { type: "string", description: "Instructions for agents working on this project (changing it needs approval)." },
+        agentNotes: { type: "string", description: "Instructions for agents working on this project (changing it needs approval unless the project has the 'full' access policy)." },
       },
     },
     run: async (a) => {
@@ -434,11 +434,11 @@ async function cli(args) {
   ssh <target> <command...>      chạy lệnh trên server
   run <command...>               chạy PowerShell trong repo với env của project
   wrangler <args...>             npx wrangler với tài khoản Cloudflare của project
-  secret <item> <field>          lấy secret (cần duyệt)
+  secret <item> <field>          lấy secret (cần duyệt, trừ dự án Toàn quyền)
   zones | dns <zone>             Cloudflare
   kinds                          các loại item và field chuẩn
   save-item '<json>'             tạo / sửa item, VD: '{"kind":"ssh","title":"VPS","fields":[{"key":"host","value":"1.2.3.4"}]}'
-  delete-item <item>             xóa item (cần duyệt)
+  delete-item <item>             xóa item (cần duyệt, trừ dự án Toàn quyền)
   save-project '<json>'          tạo / sửa project, VD: '{"name":"Shop","repoPath":"C:\\code\\shop"}'
 Tùy chọn: --project <tên|id>  --timeout <giây>`;
   }

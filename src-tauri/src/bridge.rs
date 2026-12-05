@@ -227,6 +227,7 @@ async fn gate(
             ));
         }
         AgentPolicy::Auto if !secret => true,
+        AgentPolicy::Full => true,
         _ => {
             ctx.approvals
                 .request(&ctx.app, project, action, detail, secret)
@@ -507,7 +508,12 @@ async fn secret(
         })?;
     let detail = format!("đọc secret {}.{}", item.title, field.key);
     gate(&ctx, &project, "get_secret", &detail, true).await?;
-    audit(&ctx, "get_secret", &project.name, &detail, "approved");
+    let outcome = if project.agent_policy == AgentPolicy::Full {
+        "auto (full access)"
+    } else {
+        "approved"
+    };
+    audit(&ctx, "get_secret", &project.name, &detail, outcome);
     Ok(Json(json!({ "ok": true, "value": field.value })))
 }
 

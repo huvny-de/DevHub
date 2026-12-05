@@ -17,6 +17,9 @@ pub enum AgentPolicy {
     Ask,
     /// Agents can run commands and ssh without approval. Secrets still need approval.
     Auto,
+    /// Full access: nothing in this project needs approval — commands, ssh,
+    /// reading secrets, overwriting / deleting data. Items marked hidden stay hidden.
+    Full,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

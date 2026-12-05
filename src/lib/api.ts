@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 
-export type AgentPolicy = "off" | "read" | "ask" | "auto";
+export type AgentPolicy = "off" | "read" | "ask" | "auto" | "full";
 
 export interface Project {
   id: string;

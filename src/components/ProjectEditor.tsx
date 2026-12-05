@@ -11,6 +11,11 @@ export const POLICIES: { value: AgentPolicy; label: string; desc: string }[] = [
   { value: "read", label: "Chỉ đọc", desc: "Agent đọc được context (không có secret), không chạy lệnh." },
   { value: "ask", label: "Hỏi trước", desc: "Mỗi lệnh / SSH / secret đều hiện hộp duyệt trong DevHub." },
   { value: "auto", label: "Tự động", desc: "Agent chạy lệnh & SSH không cần duyệt. Lấy secret vẫn phải duyệt." },
+  {
+    value: "full",
+    label: "Toàn quyền",
+    desc: "Không hỏi gì cả: lệnh, SSH, đọc secret, sửa / xóa dữ liệu đều tự chạy. Item “Ẩn với AI agent” vẫn ẩn.",
+  },
 ];
 
 function blank(): Project {
@@ -43,6 +48,17 @@ export function ProjectEditor() {
   const isNew = editing === "new";
   const [p, setP] = useState<Project>(isNew || !editing ? blank() : { ...editing });
   const set = (patch: Partial<Project>) => setP({ ...p, ...patch });
+  const pickPolicy = async (v: AgentPolicy) => {
+    if (
+      v === "full" &&
+      p.agentPolicy !== "full" &&
+      !(await confirmDialog(
+        "Bật Toàn quyền? AI agent sẽ chạy lệnh, SSH, đọc secret, sửa và xóa dữ liệu của dự án này mà không hỏi bạn. Chỉ bật khi bạn tin tưởng agent đang dùng.",
+      ))
+    )
+      return;
+    setP((cur) => ({ ...cur, agentPolicy: v }));
+  };
   const groups = useMemo(() => [...new Set(projects.map((x) => x.group).filter(Boolean))].sort(), [projects]);
 
   const save = async () => {
@@ -173,12 +189,16 @@ export function ProjectEditor() {
               <button
                 type="button"
                 key={o.value}
-                onClick={() => set({ agentPolicy: o.value })}
+                onClick={() => pickPolicy(o.value)}
                 className={`rounded-lg border px-3 py-2 text-left transition-colors ${
-                  p.agentPolicy === o.value ? "border-accent bg-accent/10" : "border-line hover:border-line-2"
+                  p.agentPolicy === o.value
+                    ? o.value === "full"
+                      ? "border-red-500/60 bg-red-500/10"
+                      : "border-accent bg-accent/10"
+                    : "border-line hover:border-line-2"
                 }`}
               >
-                <div className="text-[13px] font-medium">{o.label}</div>
+                <div className={`text-[13px] font-medium ${o.value === "full" ? "text-red-300" : ""}`}>{o.label}</div>
                 <div className="text-[11.5px] leading-snug text-muted">{o.desc}</div>
               </button>
             ))}

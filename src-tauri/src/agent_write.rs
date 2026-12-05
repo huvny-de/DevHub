@@ -84,7 +84,7 @@ pub struct Planned<T> {
     pub owner: Project,
     pub create: bool,
     pub detail: String,
-    /// Needs explicit approval even under `auto` or an active grant.
+    /// Needs explicit approval even under `auto` or an active grant (not under `full`).
     pub strict: bool,
 }
 
@@ -109,7 +109,7 @@ fn clip(s: &str, n: usize) -> String {
 
 fn writable(p: &Project) -> AppResult<()> {
     match p.agent_policy {
-        AgentPolicy::Ask | AgentPolicy::Auto if !p.archived => Ok(()),
+        AgentPolicy::Ask | AgentPolicy::Auto | AgentPolicy::Full if !p.archived => Ok(()),
         _ => Err(AppError::Denied(format!(
             "project '{}' không cho agent ghi dữ liệu",
             p.name
