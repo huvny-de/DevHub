@@ -12,6 +12,7 @@ mod model;
 mod monitor;
 mod password;
 mod runner;
+mod secure_fs;
 mod sshconfig;
 mod store;
 mod sync;

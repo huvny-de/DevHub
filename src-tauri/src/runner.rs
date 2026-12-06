@@ -1,6 +1,7 @@
 //! Launching terminals and running captured processes (scripts, ssh exec, wrangler).
 
 use std::collections::HashMap;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -14,6 +15,7 @@ use tokio::sync::{oneshot, watch};
 
 use crate::error::{AppError, AppResult, other};
 use crate::model::{Item, now_ms};
+use crate::secure_fs;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -150,6 +152,17 @@ impl RunManager {
         spec: RunSpec,
         timeout: Option<Duration>,
     ) -> AppResult<(String, watch::Receiver<Option<RunResult>>)> {
+        self.start_with_key_guard(app, spec, timeout, None)
+    }
+
+    /// Start a captured run while retaining a one-shot key until its child exits.
+    pub fn start_with_key_guard(
+        self: &Arc<Self>,
+        app: &AppHandle,
+        spec: RunSpec,
+        timeout: Option<Duration>,
+        key_guard: Option<OneShotKeyGuard>,
+    ) -> AppResult<(String, watch::Receiver<Option<RunResult>>)> {
         let mut cmd = build_command(&spec.program);
         if let Some(cwd) = spec.cwd.as_ref().filter(|p| p.is_dir()) {
             cmd.current_dir(cwd);
@@ -165,6 +178,7 @@ impl RunManager {
         let mut child = cmd
             .spawn()
             .map_err(|e| other(format!("không chạy được lệnh: {e}")))?;
+        let mut runs = self.runs.lock().map_err(|_| other("lock poisoned"))?;
         let id = uuid::Uuid::new_v4().to_string();
         let (kill_tx, kill_rx) = oneshot::channel::<()>();
         let info = RunInfo {
@@ -178,16 +192,14 @@ impl RunManager {
             exit_code: None,
             output: String::new(),
         };
-        self.runs
-            .lock()
-            .map_err(|_| other("lock poisoned"))?
-            .insert(
-                id.clone(),
-                RunEntry {
-                    info: info.clone(),
-                    kill: Some(kill_tx),
-                },
-            );
+        runs.insert(
+            id.clone(),
+            RunEntry {
+                info: info.clone(),
+                kill: Some(kill_tx),
+            },
+        );
+        drop(runs);
         let _ = app.emit("run-started", &info);
 
         let (res_tx, res_rx) = watch::channel::<Option<RunResult>>(None);
@@ -212,10 +224,14 @@ impl RunManager {
             };
             let mut timed_out = false;
             let status = tokio::select! {
-                s = child.wait() => s.ok(),
+                s = child.wait() => match s {
+                    Ok(status) => Some(status),
+                    Err(_) => { let _ = child.kill().await; child.wait().await.ok() }
+                },
                 _ = kill_rx => { let _ = child.kill().await; child.wait().await.ok() }
                 _ = deadline => { timed_out = true; let _ = child.kill().await; child.wait().await.ok() }
             };
+            drop(key_guard);
             let stdout = match out_task {
                 Some(t) => t.await.unwrap_or_default(),
                 None => String::new(),
@@ -426,6 +442,22 @@ pub struct SshTarget {
 }
 
 pub fn ssh_target(item: &Item, runtime_dir: &Path) -> AppResult<SshTarget> {
+    ssh_target_with_lifetime(item, runtime_dir, false).map(|(target, _)| target)
+}
+
+/// Resolve an SSH target and materialize any vault key at a unique one-shot path.
+pub fn ssh_target_one_shot(
+    item: &Item,
+    runtime_dir: &Path,
+) -> AppResult<(SshTarget, Option<OneShotKeyGuard>)> {
+    ssh_target_with_lifetime(item, runtime_dir, true)
+}
+
+fn ssh_target_with_lifetime(
+    item: &Item,
+    runtime_dir: &Path,
+    one_shot: bool,
+) -> AppResult<(SshTarget, Option<OneShotKeyGuard>)> {
     let host = item
         .field("host")
         .ok_or_else(|| AppError::Invalid("SSH item thiếu host".into()))?;
@@ -435,6 +467,7 @@ pub fn ssh_target(item: &Item, runtime_dir: &Path) -> AppResult<SshTarget> {
         None => host.to_string(),
     };
     let mut args: Vec<String> = Vec::new();
+    let mut key_guard = None;
     if let Some(port) = item.field("port") {
         port.parse::<u16>()
             .map_err(|_| AppError::Invalid(format!("port không hợp lệ: {port}")))?;
@@ -449,7 +482,13 @@ pub fn ssh_target(item: &Item, runtime_dir: &Path) -> AppResult<SshTarget> {
         args.push("IdentitiesOnly=yes".into());
         has_key = true;
     } else if let Some(content) = item.field("private_key") {
-        let path = materialize_key(runtime_dir, &item.id, content)?;
+        let path = if one_shot {
+            let (path, guard) = materialize_one_shot_key(runtime_dir, content)?;
+            key_guard = Some(guard);
+            path
+        } else {
+            materialize_key(runtime_dir, &item.id, content)?
+        };
         args.push("-i".into());
         args.push(path.to_string_lossy().into_owned());
         args.push("-o".into());
@@ -463,40 +502,84 @@ pub fn ssh_target(item: &Item, runtime_dir: &Path) -> AppResult<SshTarget> {
     if let Some(extra) = item.field("extra_args") {
         args.extend(extra.split_whitespace().map(String::from));
     }
-    Ok(SshTarget {
-        user_host,
-        args,
-        has_key,
-        password: item.field("password").map(String::from),
-    })
+    Ok((
+        SshTarget {
+            user_host,
+            args,
+            has_key,
+            password: item.field("password").map(String::from),
+        },
+        key_guard,
+    ))
 }
 
 /// Write a vault-stored private key to the runtime dir (wiped on lock / exit).
 fn materialize_key(runtime_dir: &Path, item_id: &str, content: &str) -> AppResult<PathBuf> {
-    let dir = runtime_dir.join("keys");
-    std::fs::create_dir_all(&dir)?;
     let safe_id: String = item_id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
         .collect();
-    let path = dir.join(format!("{safe_id}.key"));
+    materialize_named_key(runtime_dir, &format!("{safe_id}.key"), content)
+}
+
+fn materialize_one_shot_key(
+    runtime_dir: &Path,
+    content: &str,
+) -> AppResult<(PathBuf, OneShotKeyGuard)> {
+    let filename = format!("exec-{}.key", uuid::Uuid::new_v4());
+    let path = materialize_named_key(runtime_dir, &filename, content)?;
+    Ok((path.clone(), OneShotKeyGuard { path }))
+}
+
+fn materialize_named_key(runtime_dir: &Path, filename: &str, content: &str) -> AppResult<PathBuf> {
+    let dir = runtime_dir.join("keys");
+    secure_fs::ensure_private_dir(&dir)?;
+    let path = dir.join(filename);
+    let mut file = secure_fs::prepare_private_file(&path)?;
     let mut normalized = content.replace("\r\n", "\n");
     if !normalized.ends_with('\n') {
         normalized.push('\n');
     }
-    std::fs::write(&path, normalized.as_bytes())?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(normalized.as_bytes())?;
     Ok(path)
+}
+
+/// Owns a one-shot SSH key file and wipes it when the captured child has exited.
+pub struct OneShotKeyGuard {
+    path: PathBuf,
+}
+
+impl Drop for OneShotKeyGuard {
+    fn drop(&mut self) {
+        wipe_key_file(&self.path);
+    }
+}
+
+fn wipe_key_file(path: &Path) {
+    if let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(path)
+        && let Ok(metadata) = file.metadata()
+    {
+        let mut remaining = metadata.len();
+        let zeros = [0u8; 8192];
+        if file.seek(SeekFrom::Start(0)).is_ok() {
+            while remaining > 0 {
+                let count = remaining.min(zeros.len() as u64) as usize;
+                if file.write_all(&zeros[..count]).is_err() {
+                    break;
+                }
+                remaining -= count as u64;
+            }
+        }
+    }
+    let _ = std::fs::remove_file(path);
 }
 
 pub fn wipe_runtime(runtime_dir: &Path) {
     let keys = runtime_dir.join("keys");
     if let Ok(entries) = std::fs::read_dir(&keys) {
         for e in entries.flatten() {
-            let p = e.path();
-            if let Ok(meta) = std::fs::metadata(&p) {
-                let _ = std::fs::write(&p, vec![0u8; meta.len() as usize]);
-            }
-            let _ = std::fs::remove_file(&p);
+            wipe_key_file(&e.path());
         }
     }
 }
@@ -525,12 +608,270 @@ pub fn ssh_exec_program(t: &SshTarget, command: &str) -> Program {
 
 #[cfg(test)]
 mod tests {
-    use super::clean_clixml;
+    use std::path::{Path, PathBuf};
+
+    use super::{clean_clixml, materialize_key, materialize_one_shot_key};
+
+    struct TempRuntime(PathBuf);
+
+    impl TempRuntime {
+        fn new() -> Self {
+            let path =
+                std::env::temp_dir().join(format!("devhub-ssh-acl-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&path).expect("create temporary runtime directory");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempRuntime {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn assert_normalized_key(path: &Path) {
+        assert_eq!(
+            std::fs::read(path).expect("read materialized key"),
+            b"private key\nsecond line\n"
+        );
+    }
 
     #[test]
     fn strips_progress_and_decodes_errors() {
         let raw = "#< CLIXML\n<Objs Version=\"1.1.0.1\"><Obj S=\"progress\" RefId=\"0\"><TN/></Obj><S S=\"Error\">boom &amp; bust_x000D__x000A_</S></Objs>";
         assert_eq!(clean_clixml(raw), "boom & bust\n");
         assert_eq!(clean_clixml("plain\n"), "plain\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_key_permissions_are_set_and_repaired() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let runtime = TempRuntime::new();
+        let path = materialize_key(runtime.path(), "item-1", "private key\r\nsecond line")
+            .expect("materialize key");
+        let keys = runtime.path().join("keys");
+        assert_eq!(
+            std::fs::metadata(keys).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_normalized_key(&path);
+
+        std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        materialize_key(runtime.path(), "item-1", "private key\r\nsecond line")
+            .expect("repair key permissions");
+        assert_eq!(
+            std::fs::metadata(keys).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[cfg(windows)]
+    fn assert_protected_key_acl(path: &Path, directory: bool) {
+        use crate::secure_fs::windows::{
+            access_allowed_ace_type, current_user_sid, file_all_access, inherit_flags,
+            inherited_flag, inspect_dacl,
+        };
+
+        let info = inspect_dacl(path).expect("read key ACL");
+        assert!(info.protected, "DACL must be protected");
+        assert_eq!(info.aces.len(), 2, "DACL must contain exactly two ACEs");
+        let user_sid = current_user_sid().expect("get current user SID");
+        let mut seen = Vec::new();
+        for ace in info.aces {
+            assert_eq!(ace.ace_type, access_allowed_ace_type());
+            assert_eq!(ace.mask, file_all_access());
+            assert_eq!(ace.flags & inherited_flag(), 0);
+            assert_eq!(ace.flags, if directory { inherit_flags() } else { 0 });
+            seen.push(ace.sid.expect("access allowed ACE SID"));
+        }
+        seen.sort();
+        let mut expected = vec![user_sid, "S-1-5-18".to_string()];
+        expected.sort();
+        assert_eq!(seen, expected);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fresh_key_directory_and_file_have_exact_protected_dacls() {
+        let runtime = TempRuntime::new();
+        let path = materialize_key(runtime.path(), "item-1", "private key\r\nsecond line")
+            .expect("materialize key");
+        assert_normalized_key(&path);
+        assert_protected_key_acl(&runtime.path().join("keys"), true);
+        assert_protected_key_acl(&path, false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn materialization_repairs_broader_directory_and_file_dacls() {
+        use crate::secure_fs::windows::{inspect_dacl, set_test_dacl};
+
+        let runtime = TempRuntime::new();
+        let keys = runtime.path().join("keys");
+        std::fs::create_dir_all(&keys).expect("create keys directory");
+        set_test_dacl(&keys, true, true).expect("set broad directory DACL");
+        let path = keys.join("item-1.key");
+        std::fs::write(&path, b"old private key").expect("create old key file");
+        set_test_dacl(&path, false, true).expect("set broad file DACL");
+        assert_eq!(inspect_dacl(&path).unwrap().aces.len(), 3);
+
+        let path = materialize_key(runtime.path(), "item-1", "private key\r\nsecond line")
+            .expect("repair and materialize key");
+        assert_protected_key_acl(&keys, true);
+        assert_protected_key_acl(&path, false);
+        assert_normalized_key(&path);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn materialization_preserves_manual_workaround_dacl() {
+        use crate::secure_fs::windows::{inspect_dacl, set_test_dacl};
+
+        let runtime = TempRuntime::new();
+        let keys = runtime.path().join("keys");
+        std::fs::create_dir_all(&keys).expect("create keys directory");
+        set_test_dacl(&keys, true, false).expect("set manual-workaround DACL");
+        let before = inspect_dacl(&keys).expect("read manual-workaround DACL");
+        let path = materialize_key(runtime.path(), "item-1", "private key\r\nsecond line")
+            .expect("materialize key in protected directory");
+        let after = inspect_dacl(&keys).expect("read repaired DACL");
+        assert_eq!(before.protected, after.protected);
+        assert_eq!(before.aces.len(), after.aces.len());
+        assert_protected_key_acl(&keys, true);
+        assert_protected_key_acl(&path, false);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn one_shot_key_guard_uses_unique_path_and_preserves_interactive_key() {
+        let runtime = TempRuntime::new();
+        let interactive = materialize_key(runtime.path(), "item-1", "private key")
+            .expect("materialize interactive key");
+        let (first_path, first_guard) =
+            materialize_one_shot_key(runtime.path(), "private key").expect("first one-shot key");
+        let (second_path, second_guard) =
+            materialize_one_shot_key(runtime.path(), "private key").expect("second one-shot key");
+        assert_ne!(first_path, second_path);
+        assert_ne!(first_path, interactive);
+        assert_ne!(second_path, interactive);
+        assert!(first_path.is_file());
+        assert!(second_path.is_file());
+        #[cfg(windows)]
+        {
+            assert_protected_key_acl(&first_path, false);
+            assert_protected_key_acl(&second_path, false);
+        }
+        drop(first_guard);
+        assert!(!first_path.exists());
+        assert!(interactive.is_file());
+        drop(second_guard);
+        assert!(!second_path.exists());
+        assert!(interactive.is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn one_shot_key_file_is_mode_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let runtime = TempRuntime::new();
+        let (path, guard) =
+            materialize_one_shot_key(runtime.path(), "private key").expect("one-shot key");
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        drop(guard);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires ssh-keygen on PATH and validates Windows OpenSSH ACL handling"]
+    fn windows_openssh_accepts_materialized_ed25519_key() {
+        use std::process::Command;
+
+        fn path_ssh_keygen() -> Option<PathBuf> {
+            let path = std::env::var_os("PATH")?;
+            std::env::split_paths(&path)
+                .flat_map(|dir| [dir.join("ssh-keygen.exe"), dir.join("ssh-keygen")])
+                .find(|candidate| candidate.is_file())
+        }
+
+        let windows_root = std::env::var_os("SystemRoot")
+            .or_else(|| std::env::var_os("windir"))
+            .map(PathBuf::from);
+        let system_ssh_keygen = windows_root
+            .map(|root| root.join("System32").join("OpenSSH").join("ssh-keygen.exe"))
+            .filter(|path| path.is_file());
+        let ssh_keygen = system_ssh_keygen.or_else(path_ssh_keygen);
+        let ssh_keygen = match ssh_keygen {
+            Some(path) => path,
+            None => PathBuf::from("ssh-keygen"),
+        };
+        eprintln!("using ssh-keygen: {}", ssh_keygen.display());
+
+        let runtime = TempRuntime::new();
+        let source = runtime.path().join("src");
+        let generated = Command::new(&ssh_keygen)
+            .args(["-q", "-t", "ed25519", "-N", ""])
+            .arg("-f")
+            .arg(&source)
+            .output();
+        match generated {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skipped: selected ssh-keygen binary is unavailable");
+                return;
+            }
+            Err(error) => panic!("could not run ssh-keygen: {error}"),
+            Ok(output) => assert!(
+                output.status.success(),
+                "ssh-keygen failed to generate key: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        }
+        let content = std::fs::read_to_string(&source).expect("read generated private key");
+        let materialized = materialize_key(runtime.path(), "generated", &content)
+            .expect("materialize generated key");
+        let accepted = Command::new(&ssh_keygen)
+            .arg("-y")
+            .arg("-f")
+            .arg(&materialized)
+            .output()
+            .expect("run ssh-keygen to read materialized key");
+        assert!(
+            accepted.status.success(),
+            "ssh-keygen rejected the protected materialized key: {}",
+            String::from_utf8_lossy(&accepted.stderr)
+        );
+
+        let unprotected = runtime.path().join("unprotected.key");
+        std::fs::write(&unprotected, &content).expect("write negative-control key");
+        crate::secure_fs::windows::set_test_dacl(&unprotected, false, true)
+            .expect("add Everyone read ACE to negative-control key");
+        let rejected = Command::new(&ssh_keygen)
+            .arg("-y")
+            .arg("-f")
+            .arg(&unprotected)
+            .output()
+            .expect("run ssh-keygen against negative-control key");
+        assert!(
+            !rejected.status.success(),
+            "selected ssh-keygen does not check file permissions, so the positive result means nothing"
+        );
     }
 }

@@ -260,8 +260,15 @@ fn tail(s: String) -> String {
     format!("…(truncated)…\n{}", &s[start..])
 }
 
-async fn run_and_wait(ctx: &Ctx, spec: RunSpec, timeout: Duration) -> Result<RunResult, ApiErr> {
-    let (_, mut rx) = ctx.runs.start(&ctx.app, spec, Some(timeout))?;
+async fn run_and_wait(
+    ctx: &Ctx,
+    spec: RunSpec,
+    timeout: Duration,
+    key_guard: Option<runner::OneShotKeyGuard>,
+) -> Result<RunResult, ApiErr> {
+    let (_, mut rx) = ctx
+        .runs
+        .start_with_key_guard(&ctx.app, spec, Some(timeout), key_guard)?;
     let res = rx
         .wait_for(|r| r.is_some())
         .await
@@ -375,7 +382,7 @@ async fn ssh_exec(
     })?;
     let detail = format!("ssh {} → {}", item.title, req.command);
     gate(&ctx, &project, "ssh_exec", &detail, false).await?;
-    let target = runner::ssh_target(&item, &ctx.runtime_dir)?;
+    let (target, key_guard) = runner::ssh_target_one_shot(&item, &ctx.runtime_dir)?;
     let spec = RunSpec {
         title: format!("ssh {}", item.title),
         project_id: project.id.clone(),
@@ -385,7 +392,7 @@ async fn ssh_exec(
         program: runner::ssh_exec_program(&target, &req.command),
         display: format!("ssh {} {}", target.user_host, req.command),
     };
-    let r = run_and_wait(&ctx, spec, clamp_timeout(req.timeout_sec)).await?;
+    let r = run_and_wait(&ctx, spec, clamp_timeout(req.timeout_sec), key_guard).await?;
     audit(&ctx, "ssh_exec", &project.name, &detail, &exit_text(&r));
     Ok(result_json(r))
 }
@@ -433,7 +440,7 @@ async fn run_in_project(
         program: Program::PowerShell(script.clone()),
         display: script.clone(),
     };
-    let r = run_and_wait(ctx, spec, clamp_timeout(timeout)).await?;
+    let r = run_and_wait(ctx, spec, clamp_timeout(timeout), None).await?;
     audit(ctx, action, &project.name, &detail, &exit_text(&r));
     Ok(result_json(r))
 }

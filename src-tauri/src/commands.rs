@@ -400,7 +400,7 @@ pub fn start_ssh_exec(
             .unwrap_or_default();
         Ok((i, n))
     })?;
-    let t = runner::ssh_target(&item, &st.runtime_dir)?;
+    let (t, key_guard) = runner::ssh_target_one_shot(&item, &st.runtime_dir)?;
     let spec = RunSpec {
         title: format!(
             "ssh {}: {}",
@@ -414,9 +414,12 @@ pub fn start_ssh_exec(
         program: runner::ssh_exec_program(&t, &command),
         display: format!("ssh {} {}", t.user_host, command),
     };
-    let (id, _) = st
-        .runs
-        .start(&app, spec, Some(std::time::Duration::from_secs(1800)))?;
+    let (id, _) = st.runs.start_with_key_guard(
+        &app,
+        spec,
+        Some(std::time::Duration::from_secs(1800)),
+        key_guard,
+    )?;
     audit(
         &st,
         "ssh_exec",
