@@ -69,7 +69,7 @@ Tools agent nhận được:
 | --- | --- |
 | `devhub_context` | Briefing dự án: hướng dẫn của bạn, server, domain, Cloudflare, env (không có giá trị secret) |
 | `devhub_list_projects` / `devhub_status` | Danh sách dự án, dự án active |
-| `devhub_run` | Chạy PowerShell trong repo với env dự án được inject |
+| `devhub_run` | Chạy PowerShell trong repo với env dự án được inject; hỗ trợ `ssh_identity` và `identity_env` để cấp đường dẫn SSH key một lần |
 | `devhub_wrangler` | `npx wrangler …` với tài khoản Cloudflare của dự án |
 | `devhub_ssh_exec` | Chạy lệnh trên server qua SSH key |
 | `devhub_cloudflare_zones` / `_dns` | Đọc zones và DNS |
@@ -109,6 +109,14 @@ node devhub-mcp.mjs cli ssh "VPS production" "docker ps"
 node devhub-mcp.mjs cli wrangler deploy --project "Acme Portal"
 node devhub-mcp.mjs cli save-item '{"kind":"domain","title":"example.com","fields":[{"key":"domain","value":"example.com"}]}'
 ```
+
+Chạy lệnh local với SSH key:
+
+```powershell
+node devhub-mcp.mjs cli --project <id> run --ssh-identity "VPS Acme" --identity-env ACME_SSH_IDENTITY -- pnpm infra:apply
+```
+
+`--` kết thúc việc đọc tùy chọn CLI; các đối số phía sau được ghép bằng dấu cách thành lệnh nên `--apply` hoặc `--timeout` không bị hiểu là tùy chọn của DevHub. DevHub luôn đặt đường dẫn key trong `DEVHUB_SSH_IDENTITY` và cũng đặt đường dẫn đó vào từng tên trong `identity_env`. Mỗi tên `identity_env` phải kết thúc bằng `_IDENTITY` (không phân biệt hoa thường), tối đa tám tên khác nhau. Với `private_key` trong vault, DevHub tạo file quyền riêng tư (trên Windows chỉ user hiện tại và SYSTEM được truy cập) rồi xóa file khi tiến trình con thoát; `key_path` có sẵn được dùng trực tiếp. Đường dẫn key và các dòng nội dung key được che trong output đã lưu và kết quả trả về. Dự án `Hỏi trước` và `Tự động` cần duyệt mỗi lần chạy có SSH key; dự án `Toàn quyền` chạy tự động, còn `Chỉ đọc` bị từ chối. `cli run` trả đúng exit code của lệnh, dùng `124` khi timeout và `1` khi không xác định được mã thoát.
 
 ## Đồng bộ Google Drive (mã hóa)
 

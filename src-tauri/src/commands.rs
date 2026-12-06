@@ -378,6 +378,7 @@ pub fn start_run(
         env,
         program: Program::PowerShell(script.clone()),
         display: script.clone(),
+        redact: vec![],
     };
     let (id, _) = st.runs.start(&app, spec, None)?;
     audit(&st, "run", &p.name, &script);
@@ -413,6 +414,7 @@ pub fn start_ssh_exec(
         env: vec![],
         program: runner::ssh_exec_program(&t, &command),
         display: format!("ssh {} {}", t.user_host, command),
+        redact: vec![],
     };
     let (id, _) = st.runs.start_with_key_guard(
         &app,
@@ -471,6 +473,7 @@ pub fn run_command_item(
         env,
         program: Program::PowerShell(script.clone()),
         display: script,
+        redact: vec![],
     };
     let (id, _) = st.runs.start(&app, spec, None)?;
     Ok(Some(id))

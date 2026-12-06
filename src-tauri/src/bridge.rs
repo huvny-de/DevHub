@@ -391,6 +391,7 @@ async fn ssh_exec(
         env: vec![],
         program: runner::ssh_exec_program(&target, &req.command),
         display: format!("ssh {} {}", target.user_host, req.command),
+        redact: vec![],
     };
     let r = run_and_wait(&ctx, spec, clamp_timeout(req.timeout_sec), key_guard).await?;
     audit(&ctx, "ssh_exec", &project.name, &detail, &exit_text(&r));
@@ -404,6 +405,144 @@ struct RunReq {
     command: String,
     cwd: Option<String>,
     timeout_sec: Option<u64>,
+    ssh_identity: Option<String>,
+    identity_env: Option<Vec<String>>,
+}
+
+const DEFAULT_IDENTITY_ENV: &str = "DEVHUB_SSH_IDENTITY";
+
+fn identity_env_names(extra: &[String]) -> AppResult<Vec<String>> {
+    let mut names = vec![DEFAULT_IDENTITY_ENV.to_string()];
+    let mut seen = vec![DEFAULT_IDENTITY_ENV.to_ascii_lowercase()];
+    let mut extra_seen = Vec::new();
+    for name in extra {
+        let valid = !name.is_empty()
+            && name.len() <= 64
+            && name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && name.to_ascii_uppercase().ends_with("_IDENTITY");
+        if !valid {
+            return Err(AppError::Invalid(format!(
+                "Tên identityEnv không hợp lệ: '{name}' (cần kết thúc bằng _IDENTITY)"
+            )));
+        }
+        let folded = name.to_ascii_lowercase();
+        if !extra_seen.contains(&folded) {
+            extra_seen.push(folded.clone());
+            if extra_seen.len() > 8 {
+                return Err(AppError::Invalid(
+                    "identityEnv chỉ được có tối đa 8 tên khác nhau".into(),
+                ));
+            }
+        }
+        if !seen.contains(&folded) {
+            seen.push(folded);
+            names.push(name.clone());
+        }
+    }
+    Ok(names)
+}
+
+fn merge_identity_env(
+    project_env: Vec<(String, String)>,
+    identity_path: &str,
+    identity_names: &[String],
+) -> Vec<(String, String)> {
+    let identity_keys: Vec<String> = identity_names
+        .iter()
+        .map(|name| name.to_ascii_lowercase())
+        .collect();
+    let mut seen = Vec::new();
+    let mut env = Vec::new();
+    for (name, value) in project_env {
+        let folded = name.to_ascii_lowercase();
+        if !identity_keys.contains(&folded) && !seen.contains(&folded) {
+            seen.push(folded);
+            env.push((name, value));
+        }
+    }
+    env.extend(
+        identity_names
+            .iter()
+            .map(|name| (name.clone(), identity_path.to_string())),
+    );
+    env
+}
+
+fn identity_redactions(identity_path: &str) -> Vec<String> {
+    let swapped: String = identity_path
+        .chars()
+        .map(|c| match c {
+            '\\' => '/',
+            '/' => '\\',
+            other => other,
+        })
+        .collect();
+    if swapped == identity_path {
+        vec![identity_path.to_string()]
+    } else {
+        vec![identity_path.to_string(), swapped]
+    }
+}
+
+fn validate_ssh_identity(identity: &str) -> AppResult<()> {
+    if identity.trim().is_empty() {
+        return Err(AppError::Invalid("sshIdentity không được để trống".into()));
+    }
+    Ok(())
+}
+
+fn run_dir(project: &Project, cwd: Option<String>) -> PathBuf {
+    match cwd.filter(|c| !c.trim().is_empty()) {
+        Some(c) => {
+            let path = PathBuf::from(&c);
+            if path.is_absolute() {
+                path
+            } else {
+                PathBuf::from(&project.repo_path).join(path)
+            }
+        }
+        None => PathBuf::from(&project.repo_path),
+    }
+}
+
+fn ssh_identity_note(item_title: &str, identity_names: &[String]) -> String {
+    format!(" · SSH key: '{item_title}' → {}", identity_names.join(", "))
+}
+
+fn ssh_identity_detail(
+    dir: &std::path::Path,
+    script: &str,
+    item_title: &str,
+    identity_names: &[String],
+) -> String {
+    format!(
+        "[{}] {}{}",
+        dir.display(),
+        script,
+        ssh_identity_note(item_title, identity_names)
+    )
+}
+
+fn ssh_identity_display(script: &str, item_title: &str, identity_names: &[String]) -> String {
+    format!(
+        "{}{}",
+        script,
+        ssh_identity_note(item_title, identity_names)
+    )
+}
+
+fn redact_identity_text(text: &str, redactions: &[String]) -> String {
+    redactions.iter().fold(text.to_string(), |value, secret| {
+        if secret.is_empty() {
+            value
+        } else {
+            value.replace(secret, "<ssh-identity>")
+        }
+    })
 }
 
 async fn run_in_project(
@@ -418,17 +557,7 @@ async fn run_in_project(
         let p = agent::resolve_project(u, project_key)?;
         Ok((p.clone(), u.project_env(&p.id)))
     })?;
-    let dir = match cwd.filter(|c| !c.trim().is_empty()) {
-        Some(c) => {
-            let path = PathBuf::from(&c);
-            if path.is_absolute() {
-                path
-            } else {
-                PathBuf::from(&project.repo_path).join(path)
-            }
-        }
-        None => PathBuf::from(&project.repo_path),
-    };
+    let dir = run_dir(&project, cwd);
     let detail = format!("[{}] {}", dir.display(), script);
     gate(ctx, &project, action, &detail, false).await?;
     let spec = RunSpec {
@@ -439,6 +568,7 @@ async fn run_in_project(
         env,
         program: Program::PowerShell(script.clone()),
         display: script.clone(),
+        redact: vec![],
     };
     let r = run_and_wait(ctx, spec, clamp_timeout(timeout), None).await?;
     audit(ctx, action, &project.name, &detail, &exit_text(&r));
@@ -447,6 +577,15 @@ async fn run_in_project(
 
 async fn run(State(ctx): State<Ctx>, headers: HeaderMap, Json(req): Json<RunReq>) -> ApiResult {
     auth(&ctx, &headers)?;
+    if let Some(identity) = req.ssh_identity.as_deref() {
+        validate_ssh_identity(identity)?;
+    }
+    if req.ssh_identity.is_none() && req.identity_env.is_some() {
+        return Err(AppError::Invalid("identityEnv cần có sshIdentity".into()).into());
+    }
+    if req.ssh_identity.is_some() {
+        return run_with_ssh_identity(&ctx, req).await;
+    }
     run_in_project(
         &ctx,
         req.project.as_deref(),
@@ -456,6 +595,71 @@ async fn run(State(ctx): State<Ctx>, headers: HeaderMap, Json(req): Json<RunReq>
         req.timeout_sec,
     )
     .await
+}
+
+async fn run_with_ssh_identity(ctx: &Ctx, req: RunReq) -> ApiResult {
+    let identity = req.ssh_identity.as_deref().unwrap_or_default();
+    let (project, item, project_env) = ctx.vault.read(|u| {
+        let project = agent::resolve_project(u, req.project.as_deref())?;
+        let item = agent::resolve_item(u, project, identity, Some("ssh"))?;
+        Ok((project.clone(), item.clone(), u.project_env(&project.id)))
+    })?;
+    let identity_names = identity_env_names(req.identity_env.as_deref().unwrap_or_default())?;
+    if item.field("key_path").is_none() && item.field("private_key").is_none() {
+        return Err(AppError::Invalid("SSH item không có private key hoặc key_path".into()).into());
+    }
+    let dir = run_dir(&project, req.cwd);
+    let known_redactions = item
+        .field("key_path")
+        .map(identity_redactions)
+        .unwrap_or_default();
+    let detail = redact_identity_text(
+        &ssh_identity_detail(&dir, &req.command, &item.title, &identity_names),
+        &known_redactions,
+    );
+    gate(ctx, &project, "run_ssh_key", &detail, true).await?;
+
+    let (identity_path, key_guard) = runner::ssh_identity_for_run(&item, &ctx.runtime_dir)?;
+    let identity_path = identity_path.to_string_lossy().into_owned();
+    let env = merge_identity_env(project_env, &identity_path, &identity_names);
+    let path_redactions = identity_redactions(&identity_path);
+    let mut redactions: Vec<(String, String)> = path_redactions
+        .iter()
+        .cloned()
+        .map(|path| (path, "<ssh-identity>".into()))
+        .collect();
+    if item.field("key_path").is_none()
+        && let Some(key_content) = item.field("private_key")
+    {
+        redactions.extend(runner::ssh_key_line_redactions(key_content));
+    }
+    let display = redact_identity_text(
+        &ssh_identity_display(&req.command, &item.title, &identity_names),
+        &path_redactions,
+    );
+    let spec = RunSpec {
+        title: format!(
+            "run_ssh_key: {} → {}",
+            item.title,
+            identity_names.join(", ")
+        ),
+        project_id: project.id.clone(),
+        source: "agent".into(),
+        cwd: Some(dir),
+        env,
+        program: Program::PowerShell(req.command),
+        display,
+        redact: redactions,
+    };
+    let result = run_and_wait(ctx, spec, clamp_timeout(req.timeout_sec), key_guard).await?;
+    audit(
+        ctx,
+        "run_ssh_key",
+        &project.name,
+        &detail,
+        &exit_text(&result),
+    );
+    Ok(result_json(result))
 }
 
 #[derive(Deserialize)]
@@ -715,4 +919,105 @@ async fn save_project(
         "created": plan.create,
         "project": { "id": saved.id, "name": saved.name, "policy": saved.agent_policy, "repoPath": saved.repo_path },
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{
+        identity_env_names, identity_redactions, merge_identity_env, redact_identity_text,
+        ssh_identity_detail, ssh_identity_display,
+    };
+
+    #[test]
+    fn identity_env_validation_accepts_and_deduplicates_names() {
+        let names = identity_env_names(&[
+            "ACME_SSH_IDENTITY".into(),
+            "acme_ssh_identity".into(),
+            "DEVHUB_SSH_IDENTITY".into(),
+        ])
+        .expect("valid identity names");
+        assert_eq!(
+            names.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["DEVHUB_SSH_IDENTITY", "ACME_SSH_IDENTITY"]
+        );
+    }
+
+    #[test]
+    fn ssh_identity_validation_rejects_blank_values() {
+        assert!(super::validate_ssh_identity("").is_err());
+        assert!(super::validate_ssh_identity("   ").is_err());
+        assert!(super::validate_ssh_identity("VPS prod").is_ok());
+    }
+
+    #[test]
+    fn identity_env_validation_rejects_unsafe_names_and_too_many_names() {
+        for name in ["PATH", "NODE_OPTIONS", "1_IDENTITY", "A-B_IDENTITY"] {
+            assert!(
+                identity_env_names(&[name.into()]).is_err(),
+                "accepted {name}"
+            );
+        }
+        let too_long = format!("{}_IDENTITY", "A".repeat(56));
+        assert_eq!(too_long.len(), 65);
+        assert!(identity_env_names(&[too_long]).is_err());
+        let too_many: Vec<String> = (0..9).map(|n| format!("KEY{n}_IDENTITY")).collect();
+        assert!(identity_env_names(&too_many).is_err());
+        let too_many_including_default: Vec<String> = std::iter::once("DEVHUB_SSH_IDENTITY".into())
+            .chain((0..8).map(|n| format!("KEY{n}_IDENTITY")))
+            .collect();
+        assert!(identity_env_names(&too_many_including_default).is_err());
+    }
+
+    #[test]
+    fn identity_environment_overrides_project_names_case_insensitively() {
+        let names = identity_env_names(&["ACME_SSH_IDENTITY".into()]).expect("names");
+        let env = merge_identity_env(
+            vec![
+                ("devhub_ssh_identity".into(), "project-value".into()),
+                ("acme_ssh_identity".into(), "old-value".into()),
+                ("OTHER".into(), "kept".into()),
+                ("other".into(), "duplicate-case".into()),
+            ],
+            "C:\\runtime\\keys\\exec-1.key",
+            &names,
+        );
+        assert_eq!(
+            env,
+            vec![
+                ("OTHER".into(), "kept".into()),
+                (
+                    "DEVHUB_SSH_IDENTITY".into(),
+                    "C:\\runtime\\keys\\exec-1.key".into()
+                ),
+                (
+                    "ACME_SSH_IDENTITY".into(),
+                    "C:\\runtime\\keys\\exec-1.key".into()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn approval_and_display_details_include_only_identity_label_and_env_names() {
+        let names = identity_env_names(&["ACME_SSH_IDENTITY".into()]).expect("names");
+        let key_path = "C:\\runtime\\keys\\exec-private.key";
+        let script = format!("pnpm infra:apply {key_path}");
+        let redactions = identity_redactions(key_path);
+        let detail = redact_identity_text(
+            &ssh_identity_detail(Path::new("C:\\repo\\acme"), &script, "VPS Acme", &names),
+            &redactions,
+        );
+        let display = redact_identity_text(
+            &ssh_identity_display(&script, "VPS Acme", &names),
+            &redactions,
+        );
+        for text in [&detail, &display] {
+            assert!(text.contains("VPS Acme"));
+            assert!(text.contains("DEVHUB_SSH_IDENTITY"));
+            assert!(text.contains("ACME_SSH_IDENTITY"));
+            assert!(!text.contains(key_path));
+        }
+    }
 }

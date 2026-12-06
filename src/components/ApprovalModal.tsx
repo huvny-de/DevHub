@@ -5,6 +5,7 @@ import { useStore } from "../store";
 import { Button } from "./ui";
 
 const ACTION_LABEL: Record<string, string> = {
+  run_ssh_key: "Chạy lệnh local với SSH key",
   ssh_exec: "Chạy lệnh trên server (SSH)",
   run: "Chạy lệnh local trong repo",
   wrangler: "Chạy wrangler (Cloudflare)",

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -43,6 +43,8 @@ pub struct RunSpec {
     pub program: Program,
     /// Text shown in the UI as "the command" (never contains secrets).
     pub display: String,
+    /// Search strings and their replacement markers for captured output.
+    pub redact: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -123,9 +125,10 @@ impl RunManager {
         }
     }
 
-    fn finish(&self, id: &str, code: Option<i32>) {
+    fn finish(&self, id: &str, code: Option<i32>, redactions: &[(String, String)]) {
         if let Ok(mut m) = self.runs.lock() {
             if let Some(e) = m.get_mut(id) {
+                e.info.output = redact_output(&e.info.output, redactions);
                 e.info.finished_at = Some(now_ms());
                 e.info.exit_code = code;
                 e.kill = None;
@@ -205,32 +208,33 @@ impl RunManager {
         let (res_tx, res_rx) = watch::channel::<Option<RunResult>>(None);
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
+        let redactions = spec.redact.clone();
         let out_task = stdout.map(|s| {
-            tauri::async_runtime::spawn(pump(s, self.clone(), app.clone(), id.clone(), "stdout"))
+            tauri::async_runtime::spawn(pump(
+                s,
+                self.clone(),
+                app.clone(),
+                id.clone(),
+                "stdout",
+                redactions.clone(),
+            ))
         });
         let err_task = stderr.map(|s| {
-            tauri::async_runtime::spawn(pump(s, self.clone(), app.clone(), id.clone(), "stderr"))
+            tauri::async_runtime::spawn(pump(
+                s,
+                self.clone(),
+                app.clone(),
+                id.clone(),
+                "stderr",
+                redactions.clone(),
+            ))
         });
 
         let mgr = self.clone();
         let app2 = app.clone();
         let id2 = id.clone();
         tauri::async_runtime::spawn(async move {
-            let deadline = async {
-                match timeout {
-                    Some(t) => tokio::time::sleep(t).await,
-                    None => std::future::pending::<()>().await,
-                }
-            };
-            let mut timed_out = false;
-            let status = tokio::select! {
-                s = child.wait() => match s {
-                    Ok(status) => Some(status),
-                    Err(_) => { let _ = child.kill().await; child.wait().await.ok() }
-                },
-                _ = kill_rx => { let _ = child.kill().await; child.wait().await.ok() }
-                _ = deadline => { timed_out = true; let _ = child.kill().await; child.wait().await.ok() }
-            };
+            let (status, timed_out) = wait_child(child, timeout, kill_rx).await;
             drop(key_guard);
             let stdout = match out_task {
                 Some(t) => t.await.unwrap_or_default(),
@@ -241,7 +245,9 @@ impl RunManager {
                 None => String::new(),
             };
             let code = status.and_then(|s| s.code());
-            mgr.finish(&id2, code);
+            let stdout = redact_output(&stdout, &redactions);
+            let stderr = redact_output(&stderr, &redactions);
+            mgr.finish(&id2, code, &redactions);
             let _ = app2.emit(
                 "run-exit",
                 serde_json::json!({ "runId": id2, "exitCode": code, "timedOut": timed_out }),
@@ -263,6 +269,7 @@ async fn pump<R: AsyncRead + Unpin>(
     app: AppHandle,
     id: String,
     stream: &'static str,
+    redactions: Vec<(String, String)>,
 ) -> String {
     let mut all = String::new();
     let mut buf = vec![0u8; 8192];
@@ -283,6 +290,7 @@ async fn pump<R: AsyncRead + Unpin>(
                 if stream == "stderr" {
                     chunk = clean_clixml(&chunk);
                 }
+                chunk = redact_output(&chunk, &redactions);
                 if !chunk.is_empty() {
                     mgr.append(&id, &chunk);
                     let _ = app.emit(
@@ -305,6 +313,7 @@ async fn pump<R: AsyncRead + Unpin>(
         if stream == "stderr" {
             chunk = clean_clixml(&chunk);
         }
+        chunk = redact_output(&chunk, &redactions);
         mgr.append(&id, &chunk);
         let _ = app.emit(
             "run-output",
@@ -314,9 +323,67 @@ async fn pump<R: AsyncRead + Unpin>(
                 chunk: &chunk,
             },
         );
-        all.push_str(&chunk);
+        if all.len() < MAX_CAPTURE {
+            all.push_str(&chunk);
+        }
     }
-    all
+    redact_output(&all, &redactions)
+}
+
+async fn wait_child(
+    mut child: tokio::process::Child,
+    timeout: Option<Duration>,
+    kill_rx: oneshot::Receiver<()>,
+) -> (Option<ExitStatus>, bool) {
+    let deadline = async {
+        match timeout {
+            Some(t) => tokio::time::sleep(t).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::select! {
+        result = child.wait() => {
+            let status = match result {
+                Ok(status) => Some(status),
+                Err(_) => {
+                    let _ = child.kill().await;
+                    child.wait().await.ok()
+                }
+            };
+            (status, false)
+        }
+        _ = kill_rx => {
+            let _ = child.kill().await;
+            (child.wait().await.ok(), false)
+        }
+        _ = deadline => {
+            let _ = child.kill().await;
+            (child.wait().await.ok(), true)
+        }
+    }
+}
+
+pub fn ssh_key_line_redactions(content: &str) -> Vec<(String, String)> {
+    content
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            line.len() >= 16 && !line.starts_with("-----BEGIN") && !line.starts_with("-----END")
+        })
+        .map(|line| (line.to_string(), "<redacted-key>".to_string()))
+        .collect()
+}
+
+fn redact_output(output: &str, redactions: &[(String, String)]) -> String {
+    redactions
+        .iter()
+        .fold(output.to_string(), |text, (needle, replacement)| {
+            if needle.is_empty() {
+                text
+            } else {
+                text.replace(needle, replacement)
+            }
+        })
 }
 
 /// PowerShell serialises non-output streams as CLIXML when stderr is redirected.
@@ -451,6 +518,23 @@ pub fn ssh_target_one_shot(
     runtime_dir: &Path,
 ) -> AppResult<(SshTarget, Option<OneShotKeyGuard>)> {
     ssh_target_with_lifetime(item, runtime_dir, true)
+}
+
+/// Resolve the identity file used for a local run, materializing vault keys for one run only.
+pub fn ssh_identity_for_run(
+    item: &Item,
+    runtime_dir: &Path,
+) -> AppResult<(PathBuf, Option<OneShotKeyGuard>)> {
+    if let Some(path) = item.field("key_path") {
+        return Ok((PathBuf::from(path), None));
+    }
+    if let Some(content) = item.field("private_key") {
+        let (path, guard) = materialize_one_shot_key(runtime_dir, content)?;
+        return Ok((path, Some(guard)));
+    }
+    Err(AppError::Invalid(
+        "SSH item không có private key hoặc key_path".into(),
+    ))
 }
 
 fn ssh_target_with_lifetime(
@@ -609,8 +693,14 @@ pub fn ssh_exec_program(t: &SshTarget, command: &str) -> Program {
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
 
-    use super::{clean_clixml, materialize_key, materialize_one_shot_key};
+    use super::{
+        clean_clixml, materialize_key, materialize_one_shot_key, redact_output,
+        ssh_identity_for_run, ssh_key_line_redactions, wait_child,
+    };
+    use crate::error::AppError;
+    use crate::model::{Field, Item};
 
     struct TempRuntime(PathBuf);
 
@@ -640,11 +730,187 @@ mod tests {
         );
     }
 
+    fn ssh_item(fields: &[(&str, &str)]) -> Item {
+        Item {
+            id: "ssh-test".into(),
+            project_id: "project-test".into(),
+            linked_project_ids: vec![],
+            kind: "ssh".into(),
+            title: "VPS test".into(),
+            section: String::new(),
+            tags: vec![],
+            fields: fields
+                .iter()
+                .map(|(key, value)| Field {
+                    key: (*key).into(),
+                    label: String::new(),
+                    value: (*value).into(),
+                    secret: false,
+                    ftype: String::new(),
+                    has_value: false,
+                })
+                .collect(),
+            notes: String::new(),
+            agent_hidden: false,
+            favorite: false,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
     #[test]
     fn strips_progress_and_decodes_errors() {
         let raw = "#< CLIXML\n<Objs Version=\"1.1.0.1\"><Obj S=\"progress\" RefId=\"0\"><TN/></Obj><S S=\"Error\">boom &amp; bust_x000D__x000A_</S></Objs>";
         assert_eq!(clean_clixml(raw), "boom & bust\n");
         assert_eq!(clean_clixml("plain\n"), "plain\n");
+    }
+
+    #[test]
+    fn identity_resolution_materializes_vault_keys_and_wipes_on_guard_drop() {
+        let runtime = TempRuntime::new();
+        let item = ssh_item(&[("private_key", "private key\nsecond line")]);
+        let (path, guard) = ssh_identity_for_run(&item, runtime.path()).expect("one-shot identity");
+        assert!(path.is_file());
+        assert_normalized_key(&path);
+        #[cfg(windows)]
+        assert_protected_key_acl(&path, false);
+        drop(guard);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn identity_resolution_passes_owner_path_through_without_writing_a_file() {
+        let runtime = TempRuntime::new();
+        let owner_path = runtime.path().join("owner-key");
+        let item = ssh_item(&[("key_path", owner_path.to_string_lossy().as_ref())]);
+        let (path, guard) = ssh_identity_for_run(&item, runtime.path()).expect("owner path");
+        assert_eq!(path, owner_path);
+        assert!(guard.is_none());
+        assert!(!runtime.path().join("keys").exists());
+    }
+
+    #[test]
+    fn identity_resolution_rejects_items_without_a_key() {
+        let runtime = TempRuntime::new();
+        let item = ssh_item(&[("host", "example.test")]);
+        assert!(matches!(
+            ssh_identity_for_run(&item, runtime.path()),
+            Err(AppError::Invalid(_))
+        ));
+        assert!(!runtime.path().join("keys").exists());
+    }
+
+    #[test]
+    fn redaction_covers_both_separator_variants_and_paths_split_across_chunks() {
+        let windows_path = r"C:\runtime\keys\exec-1.key";
+        let slash_path = windows_path.replace('\\', "/");
+        let redactions = vec![
+            (windows_path.to_string(), "<ssh-identity>".to_string()),
+            (slash_path.clone(), "<ssh-identity>".to_string()),
+        ];
+        assert_eq!(redact_output(windows_path, &redactions), "<ssh-identity>");
+        assert_eq!(redact_output(&slash_path, &redactions), "<ssh-identity>");
+
+        let chunks = ["missing identity: C:\\runtime\\keys\\", "exec-1.key"];
+        let complete = chunks.concat();
+        assert_eq!(
+            redact_output(&complete, &redactions),
+            "missing identity: <ssh-identity>"
+        );
+    }
+
+    #[test]
+    fn key_body_lines_are_redacted_from_crlf_output_but_markers_remain() {
+        let key = concat!(
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n",
+            "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZWQyNTUxOQAAACB1\n",
+            "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n",
+            "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo9PQ==\n",
+            "-----END OPENSSH PRIVATE KEY-----\n",
+        );
+        let redactions = ssh_key_line_redactions(key);
+        assert_eq!(redactions.len(), 3);
+        assert!(
+            redactions
+                .iter()
+                .all(|(_, marker)| marker == "<redacted-key>")
+        );
+
+        let crlf_output = key.replace('\n', "\r\n");
+        let redacted = redact_output(&crlf_output, &redactions);
+        assert_eq!(
+            redacted,
+            concat!(
+                "-----BEGIN OPENSSH PRIVATE KEY-----\r\n",
+                "<redacted-key>\r\n",
+                "<redacted-key>\r\n",
+                "<redacted-key>\r\n",
+                "-----END OPENSSH PRIVATE KEY-----\r\n",
+            )
+        );
+    }
+
+    fn child_command(script: &str) -> tokio::process::Command {
+        #[cfg(windows)]
+        {
+            let mut command = tokio::process::Command::new("powershell.exe");
+            command.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+            command
+        }
+        #[cfg(unix)]
+        {
+            let mut command = tokio::process::Command::new("sh");
+            command.args(["-c", script]);
+            command
+        }
+    }
+
+    async fn assert_guard_wiped_after_wait(
+        script: &str,
+        timeout: Option<Duration>,
+        send_kill: bool,
+        expected_code: Option<Option<i32>>,
+        expected_timeout: bool,
+    ) {
+        let runtime = TempRuntime::new();
+        let item = ssh_item(&[("private_key", "private key")]);
+        let (key_path, guard) = ssh_identity_for_run(&item, runtime.path()).expect("identity");
+        let child = child_command(script).spawn().expect("spawn child process");
+        let (kill_tx, kill_rx) = tokio::sync::oneshot::channel();
+        let kill_task = if send_kill {
+            Some(tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let _ = kill_tx.send(());
+            }))
+        } else {
+            None
+        };
+        let (status, timed_out) = wait_child(child, timeout, kill_rx).await;
+        if let Some(task) = kill_task {
+            task.await.expect("send kill signal");
+        }
+        drop(guard);
+        assert!(!key_path.exists());
+        assert_eq!(timed_out, expected_timeout);
+        if let Some(expected) = expected_code {
+            assert_eq!(status.and_then(|status| status.code()), expected);
+        } else {
+            assert!(status.is_some());
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn one_shot_guard_is_wiped_after_exit_failure_timeout_and_kill() {
+        assert_guard_wiped_after_wait("exit 0", None, false, Some(Some(0)), false).await;
+        assert_guard_wiped_after_wait("exit 3", None, false, Some(Some(3)), false).await;
+        #[cfg(windows)]
+        let sleeper = "Start-Sleep -Seconds 10";
+        #[cfg(unix)]
+        let sleeper = "exec sleep 10";
+        assert_guard_wiped_after_wait(sleeper, Some(Duration::from_millis(300)), false, None, true)
+            .await;
+        assert_guard_wiped_after_wait(sleeper, None, true, None, false).await;
     }
 
     #[cfg(unix)]

@@ -152,7 +152,7 @@ const TOOLS = [
   {
     name: "devhub_run",
     description:
-      "Run a PowerShell command locally in the project's repo directory with the project's credentials injected as environment variables (e.g. CLOUDFLARE_API_TOKEN). May require approval.",
+      "Run a PowerShell command locally in the project's repo directory with the project's credentials injected as environment variables (e.g. CLOUDFLARE_API_TOKEN). With ssh_identity, a vault private_key is written to an owner-only one-shot file whose path is in DEVHUB_SSH_IDENTITY and each identity_env name (which must end in _IDENTITY); an existing key_path is passed through. The one-shot file is deleted when the command exits. It always needs approval unless the project has full access, and the path is redacted from output.",
     inputSchema: {
       type: "object",
       properties: {
@@ -160,12 +160,25 @@ const TOOLS = [
         command: { type: "string", description: "PowerShell command line." },
         cwd: { type: "string", description: "Optional sub-directory (relative to repo) or absolute path." },
         timeout_sec: { type: "number", description: "Default 120, max 1800." },
+        ssh_identity: { type: "string", description: "SSH item title, id or host in the same project." },
+        identity_env: {
+          type: "array",
+          items: { type: "string" },
+          description: "Extra environment variable names for the SSH identity path; each must end in _IDENTITY (max 8).",
+        },
       },
       required: ["command"],
     },
     run: async (a) =>
       formatRun(
-        await call("POST", "/v1/run", { project: a.project, command: a.command, cwd: a.cwd, timeoutSec: a.timeout_sec })
+        await call("POST", "/v1/run", {
+          project: a.project,
+          command: a.command,
+          cwd: a.cwd,
+          timeoutSec: a.timeout_sec,
+          sshIdentity: a.ssh_identity,
+          identityEnv: a.identity_env,
+        })
       ),
   },
   {
@@ -378,11 +391,26 @@ function startMcp() {
 async function cli(args) {
   const opts = {};
   const rest = [];
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--project" || args[i] === "-p") opts.project = args[++i];
-    else if (args[i] === "--timeout") opts.timeout_sec = Number(args[++i]);
-    else rest.push(args[i]);
+  let runExitCode;
+  const separator = args.indexOf("--");
+  const beforeSeparator = separator < 0 ? args : args.slice(0, separator);
+  const commandTail = separator < 0 ? [] : args.slice(separator + 1);
+  for (let i = 0; i < beforeSeparator.length; i++) {
+    if (beforeSeparator[i] === "--project" || beforeSeparator[i] === "-p") opts.project = beforeSeparator[++i];
+    else if (beforeSeparator[i] === "--timeout") opts.timeout_sec = Number(beforeSeparator[++i]);
+    else if (beforeSeparator[i] === "--ssh-identity") {
+      const value = beforeSeparator[++i];
+      if (!value || value.startsWith("--")) throw new Error("--ssh-identity cần có tên item SSH.");
+      opts.ssh_identity = value;
+    } else if (beforeSeparator[i] === "--identity-env") {
+      const value = beforeSeparator[++i];
+      if (!value || value.startsWith("--")) throw new Error("--identity-env cần có tên biến môi trường.");
+      (opts.identity_env ??= []).push(value);
+    } else {
+      rest.push(beforeSeparator[i]);
+    }
   }
+  rest.push(...commandTail);
   const [cmd, ...more] = rest;
   const byName = (n) => TOOLS.find((t) => t.name === n);
   let out;
@@ -400,7 +428,17 @@ async function cli(args) {
       out = await byName("devhub_ssh_exec").run({ ...opts, target: more[0], command: more.slice(1).join(" ") });
       break;
     case "run":
-      out = await byName("devhub_run").run({ ...opts, command: more.join(" ") });
+      {
+        const result = await call("POST", "/v1/run", {
+          project: opts.project,
+          command: more.join(" "),
+          timeoutSec: opts.timeout_sec,
+          sshIdentity: opts.ssh_identity,
+          identityEnv: opts.identity_env,
+        });
+        out = formatRun(result);
+        runExitCode = result.timedOut ? 124 : Number.isInteger(result.exitCode) ? result.exitCode : 1;
+      }
       break;
     case "wrangler":
       out = await byName("devhub_wrangler").run({ ...opts, args: more.join(" ") });
@@ -432,7 +470,8 @@ async function cli(args) {
   projects                       danh sách project
   context [project]              briefing của project
   ssh <target> <command...>      chạy lệnh trên server
-  run <command...>               chạy PowerShell trong repo với env của project
+  run [--ssh-identity <item>] [--identity-env <TÊN>]... [--] <lệnh...>
+    chạy PowerShell trong repo với env của project; --ssh-identity đưa SSH key một lần qua DEVHUB_SSH_IDENTITY
   wrangler <args...>             npx wrangler với tài khoản Cloudflare của project
   secret <item> <field>          lấy secret (cần duyệt, trừ dự án Toàn quyền)
   zones | dns <zone>             Cloudflare
@@ -440,9 +479,10 @@ async function cli(args) {
   save-item '<json>'             tạo / sửa item, VD: '{"kind":"ssh","title":"VPS","fields":[{"key":"host","value":"1.2.3.4"}]}'
   delete-item <item>             xóa item (cần duyệt, trừ dự án Toàn quyền)
   save-project '<json>'          tạo / sửa project, VD: '{"name":"Shop","repoPath":"C:\\code\\shop"}'
-Tùy chọn: --project <tên|id>  --timeout <giây>`;
+Tùy chọn: --project <tên|id> --timeout <giây> --ssh-identity <item> --identity-env <TÊN>`
   }
   process.stdout.write(out + "\n");
+  if (typeof runExitCode === "number") process.exitCode = runExitCode;
 }
 
 const argv = process.argv.slice(2);
