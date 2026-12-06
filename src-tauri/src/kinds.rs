@@ -2,9 +2,33 @@
 //! Used so agent-written items get the same keys, labels and secret flags as
 //! items created in the UI, and published to agents through `devhub_kinds`.
 
-use serde::Serialize;
+use std::sync::LazyLock;
+
+use serde::{Deserialize, Serialize};
 
 use crate::model::{Field, Item};
+
+const SECRET_NAMES_JSON: &str = include_str!("../../src/lib/secretNames.json");
+
+#[derive(Deserialize)]
+struct SecretNames {
+    substrings: Vec<String>,
+    suffixes: Vec<String>,
+    exact: Vec<String>,
+    words: Vec<String>,
+    #[cfg(test)]
+    vectors: SecretNameVectors,
+}
+
+#[cfg(test)]
+#[derive(Deserialize)]
+struct SecretNameVectors {
+    secret: Vec<String>,
+    plain: Vec<String>,
+}
+
+static SECRET_NAMES: LazyLock<Option<SecretNames>> =
+    LazyLock::new(|| serde_json::from_str(SECRET_NAMES_JSON).ok());
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -203,22 +227,64 @@ pub fn get(kind: &str) -> Option<KindSchema> {
 
 /// Field names that are secret even when the caller forgets to say so.
 pub fn looks_secret(key: &str) -> bool {
-    let k = key.to_ascii_lowercase();
-    [
-        "password",
-        "passwd",
-        "secret",
-        "token",
-        "private_key",
-        "api_key",
-        "apikey",
-        "credential",
-        "totp",
-    ]
-    .iter()
-    .any(|w| k.contains(w))
-        || k.ends_with("_key")
-        || k == "key"
+    let Some(rules) = SECRET_NAMES.as_ref() else {
+        return true;
+    };
+    let lower = key.to_lowercase();
+    if rules.substrings.iter().any(|word| lower.contains(word))
+        || rules.suffixes.iter().any(|suffix| lower.ends_with(suffix))
+        || rules.exact.contains(&lower)
+    {
+        return true;
+    }
+
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut previous_lower = false;
+    for ch in key.chars() {
+        if !ch.is_alphanumeric() {
+            if !current.is_empty() {
+                words.push(std::mem::take(&mut current).to_lowercase());
+            }
+            previous_lower = false;
+            continue;
+        }
+        if ch.is_uppercase() && previous_lower && !current.is_empty() {
+            words.push(std::mem::take(&mut current).to_lowercase());
+        }
+        current.push(ch);
+        previous_lower = ch.is_lowercase();
+    }
+    if !current.is_empty() {
+        words.push(current.to_lowercase());
+    }
+    words.iter().any(|word| rules.words.contains(word))
+}
+
+/// Whether a field name is secret by convention or by its kind's template.
+pub fn must_be_secret(kind: &str, key: &str) -> bool {
+    looks_secret(key)
+        || get(kind).is_some_and(|schema| {
+            schema
+                .fields
+                .iter()
+                .any(|field| field.secret && field.key.eq_ignore_ascii_case(key))
+        })
+}
+
+/// Lock secret-looking or template-secret fields without ever unlocking an existing field.
+pub fn lock_secret_fields(item: &mut Item) -> bool {
+    let mut changed = false;
+    for field in &mut item.fields {
+        if must_be_secret(&item.kind, &field.key) && !field.secret {
+            field.secret = true;
+            if field.ftype.is_empty() || field.ftype == "text" {
+                field.ftype = "password".into();
+            }
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Fill label / type / secret from the kind's template (a template secret flag always wins).
@@ -288,6 +354,70 @@ pub fn new_item(kind: &str, project_id: &str, title: &str, section: &str) -> Ite
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_secret_name_vectors() {
+        let rules = SECRET_NAMES
+            .as_ref()
+            .expect("shared secret names JSON parses");
+        for entries in [
+            &rules.substrings,
+            &rules.suffixes,
+            &rules.exact,
+            &rules.words,
+        ] {
+            for entry in entries {
+                assert!(!entry.is_empty(), "secret-name rule entry is empty");
+                assert_eq!(entry, &entry.to_lowercase(), "rule entry is not lowercase");
+            }
+        }
+        for name in &rules.vectors.secret {
+            assert!(looks_secret(name), "expected secret: {name}");
+            assert!(
+                must_be_secret("env", name),
+                "expected required secret: {name}"
+            );
+        }
+        for name in &rules.vectors.plain {
+            assert!(!looks_secret(name), "expected plain: {name}");
+            assert!(!must_be_secret("env", name), "expected plain field: {name}");
+        }
+    }
+
+    #[test]
+    fn template_secret_name_is_locked_even_without_secret_words() {
+        assert!(!looks_secret("connection_url"));
+        assert!(must_be_secret("database", "connection_url"));
+        assert!(must_be_secret("database", "CONNECTION_URL"));
+    }
+
+    #[test]
+    fn locking_never_unlocks_and_sets_password_type_when_needed() {
+        let mut item = new_item("env", "p", "env", "");
+        item.fields = vec![
+            Field {
+                key: "CF_INFRA_API_TOKEN".into(),
+                label: String::new(),
+                value: "secret".into(),
+                secret: false,
+                ftype: "text".into(),
+                has_value: false,
+            },
+            Field {
+                key: "NODE_ENV".into(),
+                label: String::new(),
+                value: "production".into(),
+                secret: true,
+                ftype: "text".into(),
+                has_value: false,
+            },
+        ];
+        assert!(lock_secret_fields(&mut item));
+        assert!(item.fields[0].secret);
+        assert_eq!(item.fields[0].ftype, "password");
+        assert!(item.fields[1].secret);
+        assert!(!lock_secret_fields(&mut item));
+    }
 
     #[test]
     fn template_marks_secrets() {

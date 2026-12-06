@@ -113,7 +113,8 @@ impl Item {
         let mut out = self.clone();
         for f in &mut out.fields {
             f.has_value = !f.value.is_empty();
-            if f.secret {
+            if f.secret || crate::kinds::must_be_secret(&self.kind, &f.key) {
+                f.secret = true;
                 f.value = String::new();
             }
         }

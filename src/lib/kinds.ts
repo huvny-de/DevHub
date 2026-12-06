@@ -14,6 +14,7 @@ import {
   GitBranch,
 } from "lucide-react";
 import type { Field, FieldType } from "./api";
+import secretNameRules from "./secretNames.json" with { type: "json" };
 
 export interface FieldTemplate {
   key: string;
@@ -209,6 +210,61 @@ export function templateFields(kind: string): Field[] {
     secret: !!f.secret,
     type: f.type,
   }));
+}
+
+/** Field names that must be treated as secret even when a caller forgets the flag. */
+export function looksSecret(name: string): boolean {
+  const lower = name.toLowerCase();
+  if (
+    secretNameRules.substrings.some((word) => lower.includes(word)) ||
+    secretNameRules.suffixes.some((suffix) => lower.endsWith(suffix)) ||
+    secretNameRules.exact.some((exact) => lower === exact)
+  ) {
+    return true;
+  }
+
+  const words: string[] = [];
+  let current = "";
+  let previousLower = false;
+  for (const char of name) {
+    if (!/[\p{L}\p{N}]/u.test(char)) {
+      if (current) words.push(current.toLowerCase());
+      current = "";
+      previousLower = false;
+      continue;
+    }
+    if (/\p{Uppercase}/u.test(char) && previousLower && current) {
+      words.push(current.toLowerCase());
+      current = "";
+    }
+    current += char;
+    previousLower = /\p{Lowercase}/u.test(char);
+  }
+  if (current) words.push(current.toLowerCase());
+  return words.some((word) => secretNameRules.words.includes(word));
+}
+
+/** Template-secret fields and conventionally secret field names share one rule. */
+export function mustBeSecret(kind: string, key: string): boolean {
+  return (
+    looksSecret(key) ||
+    kindDef(kind).fields.some((field) => field.secret && field.key.toLowerCase() === key.toLowerCase())
+  );
+}
+
+/** Lock fields by convention without ever clearing a flag already set by a user. */
+export function lockSecretFields<T extends { kind: string; fields: Field[] }>(item: T): T {
+  return {
+    ...item,
+    fields: item.fields.map((field) => {
+      if (!mustBeSecret(item.kind, field.key) || field.secret) return field;
+      return {
+        ...field,
+        secret: true,
+        type: !field.type || field.type === "text" ? "password" : field.type,
+      };
+    }),
+  };
 }
 
 export function fieldPlaceholder(kind: string, key: string): string | undefined {

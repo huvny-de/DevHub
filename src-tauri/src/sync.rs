@@ -66,6 +66,7 @@ impl SyncData {
         self.items.sort_by(|a, b| a.id.cmp(&b.id));
         self.tombstones.sort_by(|a, b| a.id.cmp(&b.id));
         for i in &mut self.items {
+            crate::kinds::lock_secret_fields(i);
             for f in &mut i.fields {
                 f.has_value = false;
             }

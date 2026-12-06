@@ -262,6 +262,8 @@ impl Vault {
         }
     }
 
+    /// Secret fields are always locked in memory; persisting the migration is best-effort.
+    /// A later unlock retries any records that could not be written.
     pub fn unlock(&self, password: &str) -> AppResult<()> {
         let key = self.derive_existing(password)?;
         self.note_password(password);
@@ -285,6 +287,40 @@ impl Vault {
                     checks.insert(c.item_id.clone(), c);
                 }
                 _ => {}
+            }
+        }
+        let mut changed_items = Vec::new();
+        for (id, item) in &mut items {
+            if crate::kinds::lock_secret_fields(item) {
+                changed_items.push(id.clone());
+            }
+        }
+        if !changed_items.is_empty() {
+            self.mark_dirty();
+            let migration: AppResult<Vec<(String, String, Vec<u8>)>> = changed_items
+                .iter()
+                .map(|id| {
+                    let item = items
+                        .get(id)
+                        .ok_or_else(|| other("migrated item missing in memory"))?;
+                    Ok((id.clone(), "item".to_string(), key.seal_json(id, item)?))
+                })
+                .collect();
+            match migration {
+                Ok(puts) => {
+                    if let Err(error) = self.store.apply_batch(&puts, &[], &[], &[]) {
+                        eprintln!(
+                            "[devhub] could not persist secret-field lock for {} items: {error}",
+                            changed_items.len()
+                        );
+                    }
+                }
+                Err(error) => {
+                    eprintln!(
+                        "[devhub] could not seal secret-field lock for {} items: {error}",
+                        changed_items.len()
+                    );
+                }
             }
         }
         let mut guard = self.inner.write().map_err(|_| other("lock poisoned"))?;
@@ -547,6 +583,7 @@ impl Vault {
                 f.key = f.key.trim().to_string();
             }
             item.fields.retain(|f| !f.key.is_empty());
+            crate::kinds::lock_secret_fields(&mut item);
             self.store
                 .put_record(&item.id, "item", &u.key.seal_json(&item.id, &item)?)?;
             u.items.insert(item.id.clone(), item.clone());
@@ -714,6 +751,9 @@ impl Vault {
 
     /// Make local state equal to `merged`. Returns true when visible data changed.
     pub fn apply_sync(&self, merged: &SyncData) -> AppResult<bool> {
+        let mut normalized = merged.clone();
+        normalized.normalize();
+        let merged = &normalized;
         let local_tombs = self.store.all_tombstones()?;
         self.write(|u| {
             let mut puts = Vec::new();
@@ -828,8 +868,11 @@ impl Vault {
         if self.is_initialized()? {
             return Err(AppError::AlreadyInitialized);
         }
-        let (key, data) = open_envelope_with_password(env, password)?;
+        let (key, mut data) = open_envelope_with_password(env, password)?;
         self.note_password(password);
+        for item in &mut data.items {
+            crate::kinds::lock_secret_fields(item);
+        }
         let salt = env.salt_bytes()?;
         let mut settings = Settings::default();
         if data.shared.updated_at > 0 {
@@ -892,6 +935,9 @@ fn check_id(item_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent;
+    use crate::agent_write;
+    use crate::model::{AgentPolicy, Field};
 
     fn temp_vault(pw: &str) -> (Vault, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("devhub-test-{}", uuid::Uuid::new_v4()));
@@ -950,5 +996,300 @@ mod tests {
         assert!(is_env_name("CLOUDFLARE_API_TOKEN"));
         assert!(!is_env_name("1ABC"));
         assert!(!is_env_name("api token"));
+    }
+
+    fn test_project(id: &str) -> Project {
+        Project {
+            id: id.into(),
+            name: "Test project".into(),
+            group: String::new(),
+            color: String::new(),
+            description: String::new(),
+            repo_path: String::new(),
+            agent_policy: AgentPolicy::Ask,
+            agent_notes: String::new(),
+            pinned: false,
+            archived: false,
+            created_at: 1,
+            updated_at: 1,
+        }
+    }
+
+    fn test_field(key: &str, value: &str, secret: bool, ftype: &str) -> Field {
+        Field {
+            key: key.into(),
+            label: String::new(),
+            value: value.into(),
+            secret,
+            ftype: ftype.into(),
+            has_value: false,
+        }
+    }
+
+    fn test_item(id: &str, project_id: &str, fields: Vec<Field>) -> Item {
+        Item {
+            id: id.into(),
+            project_id: project_id.into(),
+            linked_project_ids: Vec::new(),
+            kind: "env".into(),
+            title: "Environment".into(),
+            section: "DevOps".into(),
+            tags: Vec::new(),
+            fields,
+            notes: String::new(),
+            agent_hidden: false,
+            favorite: false,
+            created_at: 10,
+            updated_at: 1234,
+        }
+    }
+
+    #[test]
+    fn save_item_locks_secret_names_and_preserves_user_secret_flags() {
+        let (vault, dir) = temp_vault("violet-tractor-moss-ledger-87");
+        let project = vault
+            .save_project(test_project("project-save-secret"))
+            .unwrap();
+        let item = test_item(
+            "",
+            &project.id,
+            vec![
+                test_field(
+                    "CF_INFRA_API_TOKEN",
+                    "cf-test-token-value-123",
+                    false,
+                    "text",
+                ),
+                test_field("NODE_ENV", "production", true, "text"),
+            ],
+        );
+
+        let saved = vault.save_item(item).unwrap();
+        assert!(saved.fields[0].secret);
+        assert_eq!(saved.fields[0].ftype, "password");
+        assert!(saved.fields[0].value.is_empty());
+        assert!(saved.fields[1].secret);
+
+        vault
+            .read(|u| {
+                let memory = u.item(&saved.id)?;
+                assert!(memory.fields[0].secret);
+                assert_eq!(memory.fields[0].value, "cf-test-token-value-123");
+                assert!(memory.fields[1].secret);
+                let blob = vault
+                    .store
+                    .get_record(&saved.id)?
+                    .ok_or_else(|| other("saved item record missing"))?;
+                let stored: Item = u.key.open_json(&saved.id, &blob)?;
+                assert!(stored.fields[0].secret);
+                assert_eq!(stored.fields[0].ftype, "password");
+                assert!(stored.fields[1].secret);
+                Ok(())
+            })
+            .unwrap();
+        drop(vault);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unlock_migrates_secret_fields_without_changing_item_timestamps() {
+        let (vault, dir) = temp_vault("violet-tractor-moss-ledger-87");
+        let unsafe_item = test_item(
+            "legacy-secret",
+            "legacy-project",
+            vec![test_field(
+                "CF_INFRA_API_TOKEN",
+                "legacy-token",
+                false,
+                "text",
+            )],
+        );
+        let clean_item = test_item(
+            "legacy-clean",
+            "legacy-project",
+            vec![test_field("NODE_ENV", "production", false, "text")],
+        );
+        vault
+            .read(|u| {
+                vault.store.put_record(
+                    &unsafe_item.id,
+                    "item",
+                    &u.key.seal_json(&unsafe_item.id, &unsafe_item)?,
+                )?;
+                vault.store.put_record(
+                    &clean_item.id,
+                    "item",
+                    &u.key.seal_json(&clean_item.id, &clean_item)?,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let clean_before = vault.store.get_record(&clean_item.id).unwrap().unwrap();
+        vault.clear_dirty(i64::MAX);
+        vault.lock();
+
+        vault.unlock("violet-tractor-moss-ledger-87").unwrap();
+        assert!(vault.pending_change_at() > 0);
+        vault
+            .read(|u| {
+                let memory = u.item(&unsafe_item.id)?;
+                assert!(memory.fields[0].secret);
+                assert_eq!(memory.fields[0].ftype, "password");
+                assert_eq!(memory.updated_at, unsafe_item.updated_at);
+                let unsafe_blob = vault
+                    .store
+                    .get_record(&unsafe_item.id)?
+                    .ok_or_else(|| other("migrated item record missing"))?;
+                let stored: Item = u.key.open_json(&unsafe_item.id, &unsafe_blob)?;
+                assert!(stored.fields[0].secret);
+                assert_eq!(stored.updated_at, unsafe_item.updated_at);
+                assert_eq!(
+                    vault.store.get_record(&clean_item.id)?.as_deref(),
+                    Some(clean_before.as_slice())
+                );
+                Ok(())
+            })
+            .unwrap();
+        drop(vault);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn apply_sync_locks_secret_fields_before_storing_them() {
+        let (vault, dir) = temp_vault("violet-tractor-moss-ledger-87");
+        let project = vault
+            .save_project(test_project("project-sync-secret"))
+            .unwrap();
+        let incoming = test_item(
+            "sync-secret",
+            &project.id,
+            vec![test_field(
+                "CF_INFRA_API_TOKEN",
+                "incoming-token",
+                false,
+                "text",
+            )],
+        );
+        let merged = SyncData {
+            items: vec![incoming],
+            ..SyncData::default()
+        };
+
+        assert!(vault.apply_sync(&merged).unwrap());
+        vault
+            .read(|u| {
+                let memory = u.item("sync-secret")?;
+                assert!(memory.fields[0].secret);
+                assert_eq!(memory.fields[0].ftype, "password");
+                let blob = vault
+                    .store
+                    .get_record("sync-secret")?
+                    .ok_or_else(|| other("synced item record missing"))?;
+                let stored: Item = u.key.open_json("sync-secret", &blob)?;
+                assert!(stored.fields[0].secret);
+                Ok(())
+            })
+            .unwrap();
+        drop(vault);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn agent_context_and_write_summary_withhold_unlocked_secret_names() {
+        let (vault, dir) = temp_vault("violet-tractor-moss-ledger-87");
+        let project = vault
+            .save_project(test_project("project-agent-secret"))
+            .unwrap();
+        let item = test_item(
+            "agent-secret",
+            &project.id,
+            vec![
+                test_field(
+                    "CF_INFRA_API_TOKEN",
+                    "cf-test-token-value-123",
+                    false,
+                    "text",
+                ),
+                test_field("NODE_ENV", "production", false, "text"),
+            ],
+        );
+        let masked = item.masked();
+        assert!(masked.fields[0].secret);
+        assert!(masked.fields[0].value.is_empty());
+        assert_eq!(item.fields[0].value, "cf-test-token-value-123");
+        vault
+            .write(|u| {
+                u.items.insert(item.id.clone(), item.clone());
+                let context = agent::context_markdown(u, u.project(&project.id)?);
+                assert!(!context.contains("cf-test-token-value-123"));
+                let secrets_line = context
+                    .lines()
+                    .find(|line| line.starts_with("  - secrets stored"))
+                    .ok_or_else(|| other("secrets stored line missing from context"))?;
+                assert!(secrets_line.contains("CF_INFRA_API_TOKEN"));
+                assert!(
+                    !context
+                        .lines()
+                        .any(|line| line.contains("CF_INFRA_API_TOKEN:"))
+                );
+                assert!(context.contains("NODE_ENV: production"));
+                let summary = agent_write::item_summary(u, &item);
+                let field = summary["fields"]
+                    .as_array()
+                    .and_then(|fields| fields.first())
+                    .ok_or_else(|| other("summary field missing"))?;
+                assert!(field["value"].is_null());
+                assert!(field["secret"].as_bool().unwrap_or(false));
+                Ok(())
+            })
+            .unwrap();
+        drop(vault);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restore_from_locks_unsecured_secret_names_in_memory_and_storage() {
+        let password = "violet-tractor-moss-ledger-87";
+        let (source, source_dir) = temp_vault(password);
+        let target_dir = std::env::temp_dir().join(format!("devhub-test-{}", uuid::Uuid::new_v4()));
+        let restored = Vault::new(Store::open(&target_dir.join("vault.db")).unwrap());
+        let project = test_project("restore-project");
+        let incoming = test_item(
+            "restore-secret",
+            &project.id,
+            vec![test_field(
+                "CF_INFRA_API_TOKEN",
+                "restored-token",
+                false,
+                "text",
+            )],
+        );
+        let data = SyncData {
+            projects: vec![project],
+            items: vec![incoming],
+            ..SyncData::default()
+        };
+        let bytes = source.seal_envelope(&data).unwrap();
+        let envelope = Envelope::parse(&bytes).unwrap();
+
+        restored.restore_from(&envelope, password).unwrap();
+        restored
+            .read(|u| {
+                let memory = u.item("restore-secret")?;
+                assert!(memory.fields[0].secret);
+                let blob = restored
+                    .store
+                    .get_record("restore-secret")?
+                    .ok_or_else(|| other("restored item record missing"))?;
+                let stored: Item = u.key.open_json("restore-secret", &blob)?;
+                assert!(stored.fields[0].secret);
+                Ok(())
+            })
+            .unwrap();
+
+        drop(restored);
+        drop(source);
+        let _ = std::fs::remove_dir_all(target_dir);
+        let _ = std::fs::remove_dir_all(source_dir);
     }
 }

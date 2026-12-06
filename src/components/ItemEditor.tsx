@@ -1,7 +1,7 @@
 import { Eye, EyeOff, Lock, Plus, Trash2, Unlock } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { api, type Field, type Item } from "../lib/api";
-import { KINDS, fieldPlaceholder, kindDef, templateFields } from "../lib/kinds";
+import { KINDS, fieldPlaceholder, kindDef, lockSecretFields, mustBeSecret, templateFields } from "../lib/kinds";
 import { useStore } from "../store";
 import { Button, IconButton, Label, Modal, Toggle } from "./ui";
 
@@ -27,8 +27,8 @@ function emptyItem(projectId: string, kind: string): Item {
 function withTemplate(item: Item): Item {
   const have = new Set(item.fields.map((f) => f.key.toLowerCase()));
   const extra = templateFields(item.kind).filter((f) => !have.has(f.key.toLowerCase()));
-  if (item.kind === "env") return item.fields.length ? item : { ...item, fields: templateFields("env") };
-  return { ...item, fields: [...item.fields, ...extra] };
+  if (item.kind === "env") return lockSecretFields(item.fields.length ? item : { ...item, fields: templateFields("env") });
+  return lockSecretFields({ ...item, fields: [...item.fields, ...extra] });
 }
 
 function FieldInput({
@@ -118,13 +118,23 @@ export function ItemEditor() {
   const def = kindDef(item.kind);
   const set = (patch: Partial<Item>) => setItem({ ...item, ...patch });
   const setField = (idx: number, patch: Partial<Field>) =>
-    set({ fields: item.fields.map((f, i) => (i === idx ? { ...f, ...patch } : f)) });
+    set({
+      fields: item.fields.map((f, i) => {
+        if (i !== idx) return f;
+        const updated = { ...f, ...patch };
+        if (mustBeSecret(item.kind, updated.key)) {
+          updated.secret = true;
+          if (!updated.type || updated.type === "text") updated.type = "password";
+        }
+        return updated;
+      }),
+    });
   const templateKeys = new Set(def.fields.map((f) => f.key));
 
   const changeKind = (kind: string) => {
     const keep = item.fields.filter((f) => f.value);
     const tpl = templateFields(kind).filter((t) => !keep.some((k) => k.key === t.key));
-    setItem({ ...item, kind, section: kindDef(kind).defaultSection, fields: [...keep, ...tpl] });
+    setItem(lockSecretFields({ ...item, kind, section: kindDef(kind).defaultSection, fields: [...keep, ...tpl] }));
   };
 
   const save = async () => {
@@ -145,7 +155,7 @@ export function ItemEditor() {
           .filter((f) => f.key.trim() && f.value.trim() !== "")
           .map(({ hasValue: _h, ...f }) => ({ ...f, key: f.key.trim(), value: f.type === "multiline" ? f.value : f.value.trim() })),
       };
-      const saved = await api.saveItem(payload);
+      const saved = await api.saveItem(lockSecretFields(payload));
       upsertItem(saved);
       toast(isNew ? "Đã thêm" : "Đã lưu");
       close();
@@ -235,6 +245,7 @@ export function ItemEditor() {
         <div className="space-y-2.5">
           {item.fields.map((f, idx) => {
             const isTpl = templateKeys.has(f.key) && item.kind !== "env";
+            const alwaysSecret = mustBeSecret(item.kind, f.key);
             return (
               <div key={idx} className="grid grid-cols-[150px_1fr_auto] items-start gap-2">
                 {isTpl ? (
@@ -244,17 +255,17 @@ export function ItemEditor() {
                     className="field-input font-mono text-[12px]"
                     value={f.key}
                     placeholder={item.kind === "env" ? "VAR_NAME" : "tên_field"}
-                    onChange={(e) =>
-                      setField(idx, {
-                        key: item.kind === "env" ? e.target.value.toUpperCase().replace(/[^A-Z0-9_]/g, "_") : e.target.value,
-                      })
-                    }
+                    onChange={(e) => {
+                      const key = item.kind === "env" ? e.target.value.toUpperCase().replace(/[^A-Z0-9_]/g, "_") : e.target.value;
+                      setField(idx, { key });
+                    }}
                   />
                 )}
                 <FieldInput field={f} kind={item.kind} onChange={(v) => setField(idx, { value: v })} />
                 <div className="flex pt-0.5">
                   <IconButton
-                    title={f.secret ? "Đang là bí mật (mã hóa, ẩn với agent) — bấm để bỏ" : "Đánh dấu bí mật"}
+                    title={alwaysSecret ? "Tên này luôn được lưu bí mật" : f.secret ? "Đang là bí mật (mã hóa, ẩn với agent) — bấm để bỏ" : "Đánh dấu bí mật"}
+                    disabled={alwaysSecret}
                     onClick={() => setField(idx, { secret: !f.secret, type: !f.secret && f.type === "text" ? "password" : f.type })}
                     className={f.secret ? "text-amber-300!" : ""}
                   >

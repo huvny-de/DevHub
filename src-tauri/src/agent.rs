@@ -314,7 +314,7 @@ pub fn context_markdown(u: &Unlocked, project: &Project) -> String {
                 if f.value.is_empty() {
                     continue;
                 }
-                if f.secret {
+                if f.secret || crate::kinds::must_be_secret(&i.kind, &f.key) {
                     secrets.push(f.key.as_str());
                 } else if f.ftype == "multiline" {
                     s.push_str(&format!(

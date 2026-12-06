@@ -88,10 +88,10 @@ pub struct Planned<T> {
     pub strict: bool,
 }
 
-fn shown(f: &Field) -> String {
+fn shown(f: &Field, kind: &str) -> String {
     if f.value.is_empty() {
         "(trống)".into()
-    } else if f.secret {
+    } else if f.secret || kinds::must_be_secret(kind, &f.key) {
         "•••••• (bí mật)".into()
     } else {
         let v: String = f.value.chars().take(160).collect();
@@ -199,7 +199,7 @@ fn plan_create_item(u: &Unlocked, project: &Project, req: &ItemInput) -> AppResu
 
     let mut detail = format!("Tạo mới [{kind}] \"{title}\" · {section}\n");
     for f in &fields {
-        detail.push_str(&format!("  + {} = {}\n", f.key, shown(f)));
+        detail.push_str(&format!("  + {} = {}\n", f.key, shown(f, kind)));
     }
     if !linked.is_empty() {
         detail.push_str(&format!(
@@ -288,7 +288,7 @@ fn plan_update_item(
             .find(|f| f.key.eq_ignore_ascii_case(fi.key.trim()))
         {
             Some(f) => {
-                let before = shown(f);
+                let before = shown(f, &item.kind);
                 if fi.secret == Some(true) && !f.secret {
                     f.secret = true;
                     lines.push(format!("  ~ {}: đánh dấu bí mật", f.key));
@@ -297,16 +297,22 @@ fn plan_update_item(
                     f.label = l;
                 }
                 if let Some(v) = fi.value.clone().filter(|v| *v != f.value) {
-                    if f.secret && !f.value.is_empty() {
+                    if (f.secret || kinds::must_be_secret(&item.kind, &f.key))
+                        && !f.value.is_empty()
+                    {
                         strict = true;
                     }
                     f.value = v;
-                    lines.push(format!("  ~ {}: {before} → {}", f.key, shown(f)));
+                    lines.push(format!(
+                        "  ~ {}: {before} → {}",
+                        f.key,
+                        shown(f, &item.kind)
+                    ));
                 }
             }
             None => {
                 let f = new_field(&item.kind, fi)?;
-                lines.push(format!("  + {} = {}", f.key, shown(&f)));
+                lines.push(format!("  + {} = {}", f.key, shown(&f, &item.kind)));
                 item.fields.push(f);
             }
         }
@@ -323,7 +329,7 @@ fn plan_update_item(
             .position(|f| f.key.eq_ignore_ascii_case(k))
         {
             let f = item.fields.remove(pos);
-            if f.secret && !f.value.is_empty() {
+            if (f.secret || kinds::must_be_secret(&item.kind, &f.key)) && !f.value.is_empty() {
                 strict = true;
             }
             lines.push(format!("  - {} (xóa field)", f.key));
@@ -370,7 +376,7 @@ pub fn plan_delete_item(
     let secrets = item
         .fields
         .iter()
-        .filter(|f| f.secret && !f.value.is_empty())
+        .filter(|f| (f.secret || kinds::must_be_secret(&item.kind, &f.key)) && !f.value.is_empty())
         .count();
     let detail = format!(
         "Xóa [{}] \"{}\" khỏi project {}\n  {} field, {} giá trị bí mật — không hoàn tác được",
@@ -507,9 +513,13 @@ pub fn item_summary(u: &Unlocked, item: &Item) -> Value {
         "sharedWith": item.linked_project_ids.iter().filter_map(|id| u.projects.get(id).map(|p| p.name.clone())).collect::<Vec<_>>(),
         "fields": item.fields.iter().map(|f| json!({
             "key": f.key,
-            "secret": f.secret,
+            "secret": f.secret || kinds::must_be_secret(&item.kind, &f.key),
             "hasValue": f.has_value || !f.value.is_empty(),
-            "value": if f.secret { Value::Null } else { Value::String(f.value.clone()) },
+            "value": if f.secret || kinds::must_be_secret(&item.kind, &f.key) {
+                Value::Null
+            } else {
+                Value::String(f.value.clone())
+            },
         })).collect::<Vec<_>>(),
     })
 }
