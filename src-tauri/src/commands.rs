@@ -225,7 +225,25 @@ pub async fn save_settings(
     if before.bridge_enabled != saved.bridge_enabled || before.bridge_port != saved.bridge_port {
         crate::apply_bridge(&app).await;
     }
+    if before.screen_guard != saved.screen_guard {
+        crate::screen_guard::apply(&app);
+        audit(
+            &st,
+            "screen_guard",
+            "",
+            if saved.screen_guard {
+                "bật ẩn nội dung khi chụp / quay màn hình"
+            } else {
+                "tắt ẩn nội dung khi chụp / quay màn hình"
+            },
+        );
+    }
     Ok(saved)
+}
+
+#[tauri::command]
+pub fn screen_guard_status(st: State<'_, AppState>) -> crate::screen_guard::GuardStatus {
+    st.screen_guard.status()
 }
 
 #[tauri::command]

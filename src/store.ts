@@ -8,6 +8,7 @@ import {
   type Item,
   type Project,
   type RunInfo,
+  type ScreenGuardStatus,
   type Settings,
   type SyncStatus,
 } from "./lib/api";
@@ -43,6 +44,12 @@ interface State {
   editingItem: { item: Item | null; projectId: string; kind?: string; section?: string } | null;
   editingProject: Project | null | "new";
   sync: SyncStatus | null;
+  /** Screen-capture guard: setting state and capture tools seen by the backend. */
+  guard: ScreenGuardStatus;
+  /** "Print Screen" pressed in DevHub: hide content until this time (ms). */
+  guardKeyUntil: number;
+  /** Detections the user chose to show content for; cleared when they end. */
+  guardRevealed: string[];
 
   boot: () => Promise<void>;
   loadSync: () => Promise<void>;
@@ -66,7 +73,13 @@ interface State {
   editItem: (projectId: string, item: Item | null, kind?: string, section?: string) => void;
   closeItemEditor: () => void;
   editProject: (p: Project | null | "new") => void;
+  setGuard: (g: ScreenGuardStatus) => void;
+  guardKeyPressed: () => void;
+  revealGuarded: (detections: string[]) => void;
 }
+
+export const PRINT_SCREEN_DETECTION = "Phím Print Screen";
+const PRINT_SCREEN_HIDE_MS = 4000;
 
 let toastSeq = 1;
 
@@ -87,6 +100,9 @@ export const useStore = create<State>((set, get) => ({
   editingItem: null,
   editingProject: null,
   sync: null,
+  guard: { enabled: true, tools: [] },
+  guardKeyUntil: 0,
+  guardRevealed: [],
 
   loadSync: async () => {
     try {
@@ -101,6 +117,7 @@ export const useStore = create<State>((set, get) => ({
       const st = await api.vaultStatus();
       set({ dataDir: st.dataDir });
       get().loadSync();
+      api.screenGuardStatus().then(get().setGuard, () => {});
       if (!st.initialized) set({ phase: "setup" });
       else if (!st.unlocked) set({ phase: "locked" });
       else await get().refresh();
@@ -186,7 +203,31 @@ export const useStore = create<State>((set, get) => ({
   editItem: (projectId, item, kind, section) => set({ editingItem: { projectId, item, kind, section } }),
   closeItemEditor: () => set({ editingItem: null }),
   editProject: (editingProject) => set({ editingProject }),
+  setGuard: (guard) =>
+    // A revealed detection that ended is forgotten, so the next one hides again.
+    set((s) => ({
+      guard,
+      guardRevealed: s.guardRevealed.filter((d) => d === PRINT_SCREEN_DETECTION || guard.tools.includes(d)),
+    })),
+  guardKeyPressed: () => {
+    if (!get().guard.enabled) return;
+    const until = Date.now() + PRINT_SCREEN_HIDE_MS;
+    set((s) => ({ guardKeyUntil: until, guardRevealed: s.guardRevealed.filter((d) => d !== PRINT_SCREEN_DETECTION) }));
+    setTimeout(() => {
+      if (get().guardKeyUntil === until)
+        set((s) => ({ guardKeyUntil: 0, guardRevealed: s.guardRevealed.filter((d) => d !== PRINT_SCREEN_DETECTION) }));
+    }, PRINT_SCREEN_HIDE_MS);
+  },
+  revealGuarded: (detections) => set((s) => ({ guardRevealed: [...new Set([...s.guardRevealed, ...detections])] })),
 }));
+
+/** Detections that should hide content right now (empty when the guard is off). */
+export function activeDetections(s: Pick<State, "guard" | "guardKeyUntil">, now = Date.now()): string[] {
+  if (!s.guard.enabled) return [];
+  const out = [...s.guard.tools];
+  if (s.guardKeyUntil > now) out.push(PRINT_SCREEN_DETECTION);
+  return out;
+}
 
 export function projectItems(items: Item[], projectId: string): Item[] {
   return items.filter((i) => i.projectId === projectId || i.linkedProjectIds.includes(projectId));

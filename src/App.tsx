@@ -1,10 +1,11 @@
 import { listen } from "@tauri-apps/api/event";
 import { Cloud, CloudAlert, CloudOff, Loader2, Star, TerminalSquare } from "lucide-react";
 import { useEffect } from "react";
-import { api, type ApprovalRequest, type RunInfo } from "./lib/api";
+import { api, type ApprovalRequest, type RunInfo, type ScreenGuardStatus } from "./lib/api";
 import { useStore } from "./store";
 import { AgentPage } from "./components/AgentPage";
 import { ApprovalModal } from "./components/ApprovalModal";
+import { CaptureShield } from "./components/CaptureShield";
 import { CommandPalette } from "./components/CommandPalette";
 import { Dashboard } from "./components/Dashboard";
 import { ItemEditor } from "./components/ItemEditor";
@@ -48,6 +49,7 @@ function useBackendEvents() {
         if (s().phase === "unlocked") s().refresh();
       }),
       listen("sync-status", () => s().loadSync()),
+      listen<ScreenGuardStatus>("screen-guard", (e) => s().setGuard(e.payload)),
     ];
     return () => {
       subs.forEach((p) => p.then((un) => un()));
@@ -82,11 +84,17 @@ function useActivityAndKeys() {
     };
     window.addEventListener("mousemove", activity, { passive: true });
     window.addEventListener("mousedown", activity, { passive: true });
+    // Windows only sends key-up for Print Screen.
+    const printScreen = (e: KeyboardEvent) => {
+      if (e.key === "PrintScreen") useStore.getState().guardKeyPressed();
+    };
     window.addEventListener("keydown", keys);
+    window.addEventListener("keyup", printScreen);
     return () => {
       window.removeEventListener("mousemove", activity);
       window.removeEventListener("mousedown", activity);
       window.removeEventListener("keydown", keys);
+      window.removeEventListener("keyup", printScreen);
     };
   }, []);
 }
@@ -195,6 +203,7 @@ export default function App() {
       <ApprovalModal />
       <ConfirmHost />
       <Toasts />
+      <CaptureShield />
     </div>
   );
 }

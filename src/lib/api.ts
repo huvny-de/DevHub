@@ -51,6 +51,8 @@ export interface Settings {
   bridgePort: number;
   activeProjectId: string | null;
   globalShortcut: string;
+  /** Keep DevHub out of screenshots / recordings and hide content while a capture tool runs. */
+  screenGuard: boolean;
   sections: string[];
   groups: string[];
   lastCheckAt: number;
@@ -117,6 +119,12 @@ export interface Snapshot {
   items: Item[];
   settings: Settings;
   checks: CheckResult[];
+}
+
+export interface ScreenGuardStatus {
+  enabled: boolean;
+  /** Capture / recording / screen-share tools running right now. */
+  tools: string[];
 }
 
 export interface VaultStatus {
@@ -250,6 +258,7 @@ export const api = {
 
   saveSettings: (settings: Settings) => invoke<Settings>("save_settings", { settings }),
   setActiveProject: (id: string | null) => invoke<Settings>("set_active_project", { id }),
+  screenGuardStatus: () => invoke<ScreenGuardStatus>("screen_guard_status"),
 
   openUrl: (url: string) => invoke<void>("open_url", { url }),
   openPath: (path: string) => invoke<void>("open_path", { path }),

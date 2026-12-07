@@ -131,6 +131,9 @@ pub struct Settings {
     pub bridge_port: u16,
     pub active_project_id: Option<String>,
     pub global_shortcut: String,
+    /// Keep the window out of screenshots / recordings / screen shares and hide
+    /// content while a capture tool runs. Per device, not synced.
+    pub screen_guard: bool,
     pub sections: Vec<String>,
     pub groups: Vec<String>,
     pub last_check_at: i64,
@@ -147,6 +150,7 @@ impl Default for Settings {
             bridge_port: 47821,
             active_project_id: None,
             global_shortcut: "CommandOrControl+Shift+Space".into(),
+            screen_guard: true,
             sections: [
                 "Frontend", "Backend", "Hosting", "Domain", "DevOps", "Database", "Accounts",
                 "Khác",

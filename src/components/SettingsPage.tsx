@@ -109,6 +109,19 @@ export function SettingsPage() {
               />
             </div>
           </div>
+          <div className="mt-4 border-t border-line pt-4">
+            <Toggle
+              checked={draft.screenGuard}
+              onChange={(v) => set({ screenGuard: v })}
+              label="Ẩn nội dung khi chụp / quay màn hình"
+            />
+            <p className="mt-1.5 pl-10 text-[12px] leading-relaxed text-muted">
+              Cửa sổ DevHub hiện thành vùng trống trong ảnh chụp, bản quay và khi chia sẻ màn hình (Teams, Zoom, Meet…).
+              Khi phát hiện công cụ chụp / quay (Snipping Tool, Win+Shift+S, Print Screen, OBS, Bandicam, Zoom đang
+              chia sẻ…), DevHub che toàn bộ nội dung cho tới khi công cụ đóng. Tắt nếu bạn cần chia sẻ hay quay màn hình
+              DevHub. Chỉ áp dụng trên máy này.
+            </p>
+          </div>
         </Section>
 
         <Section title="Phím tắt & tổ chức">

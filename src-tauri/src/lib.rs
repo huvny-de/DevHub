@@ -12,6 +12,7 @@ mod model;
 mod monitor;
 mod password;
 mod runner;
+mod screen_guard;
 mod secure_fs;
 mod sshconfig;
 mod store;
@@ -31,6 +32,7 @@ use crate::agent::Approvals;
 use crate::bridge::Bridge;
 use crate::error::{AppResult, other};
 use crate::runner::RunManager;
+use crate::screen_guard::ScreenGuard;
 use crate::store::Store;
 use crate::sync::SyncManager;
 use crate::vault::Vault;
@@ -43,6 +45,7 @@ pub struct AppState {
     pub approvals: Arc<Approvals>,
     pub bridge: Bridge,
     pub sync: Arc<SyncManager>,
+    pub screen_guard: ScreenGuard,
     pub data_dir: PathBuf,
     pub runtime_dir: PathBuf,
     pub mcp_script: PathBuf,
@@ -174,6 +177,7 @@ pub async fn on_unlocked(app: &AppHandle) {
         .read(|u| Ok((u.settings.global_shortcut.clone(), u.settings.last_check_at)))
         .unwrap_or_default();
     let _ = register_shortcut(app, &accel);
+    screen_guard::apply(app);
     st.sync.persist_pending(&st.vault);
     apply_bridge(app).await;
     let _ = app.emit("vault-unlocked", ());
@@ -230,12 +234,16 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         approvals: Arc::new(Approvals::default()),
         bridge: Bridge::default(),
         sync: Arc::new(SyncManager::default()),
+        screen_guard: ScreenGuard::default(),
         data_dir,
         runtime_dir,
         mcp_script,
     });
 
     let handle = app.handle().clone();
+    // The window starts protected (tauri.conf.json); drop it only if the user turned it off.
+    screen_guard::apply(&handle);
+    screen_guard::spawn_watch(handle.clone());
     let _ = register_shortcut(&handle, &model::Settings::default().global_shortcut);
     let h2 = handle.clone();
     tauri::async_runtime::spawn(async move { apply_bridge(&h2).await });
@@ -283,6 +291,7 @@ pub fn run() {
             commands::copy_text,
             commands::totp_code,
             commands::save_settings,
+            commands::screen_guard_status,
             commands::set_active_project,
             commands::open_url,
             commands::open_path,
