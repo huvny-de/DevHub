@@ -4,3 +4,16 @@ src-tauri/target/
 src-tauri/gen/
 *.log
 *.tsbuildinfo
+
+# Local vault data, secrets and backups: never commit
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.dhv
+bridge.json
+.env
+.env.*
+!.env.example
+*.pem
+*.key
