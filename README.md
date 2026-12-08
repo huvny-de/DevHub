@@ -150,3 +150,7 @@ Cách hoạt động:
 
 `%APPDATA%\com.devhub.desktop\` — `vault.db` (mã hóa), `bridge.json`, `agent\devhub-mcp.mjs`. Bản đồng bộ: `devhub-sync.dhv` (Drive app folder hoặc thư mục bạn chọn).
 Biến `DEVHUB_DATA_DIR` cho phép chạy một vault riêng (VD để thử nghiệm).
+
+## Giấy phép
+
+[MIT](LICENSE)

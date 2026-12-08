@@ -2,6 +2,7 @@
 name = "devhub"
 version = "0.1.0"
 description = "Local hub for projects, accounts, servers, domains and agent access"
+license = "MIT"
 edition = "2024"
 publish = false
 
